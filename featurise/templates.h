@@ -251,8 +251,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       a.entity = pick("label_entity_id", "");
       a.iCode = iCode == "." || iCode == "?" ? "" : iCode;
       a.x = jsParseFloat(pick("Cartn_x", "0")); a.y = jsParseFloat(pick("Cartn_y", "0")); a.z = jsParseFloat(pick("Cartn_z", "0"));
-      double occ = jsParseFloat(pick("occupancy", "1"));
-      a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
+      a.occupancy = jsParseFloat(pick("occupancy", "1"));
       atoms.push_back(a);
     }
     i = j;
@@ -300,12 +299,21 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
   return out;
 }
 
-inline TemplateStructure residuesFromCif(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
+inline TemplateStructure residuesFromCif(const std::string& text, const std::string* chain,
+                                         const TemplatePolicy& policy = {}, bool* allZeroOccupancy = nullptr) {
   std::vector<CifAtom> atoms;
+  bool haveMappedAtom = false, zeroOnly = true;
   auto labelled = [](const CifAtom& a) { return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq; };
-  for (auto& a : parseCifAtoms(text))
-    if ((!a.hetero || a.resName == "MSE" || (keepsHetero(a.resName) && labelled(a))) && a.occupancy > 0 && std::isfinite(a.x))
-      atoms.push_back(a);
+  for (auto& a : parseCifAtoms(text)) {
+    if (a.hetero && a.resName != "MSE" && !(keepsHetero(a.resName) && labelled(a))) continue;
+    if (allZeroOccupancy && (!chain || a.chain == *chain)) {
+      haveMappedAtom = true;
+      zeroOnly = zeroOnly && a.occupancy == 0 && labelled(a) &&
+                 std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z);
+    }
+    if (a.occupancy > 0 && std::isfinite(a.x)) atoms.push_back(a);
+  }
+  if (allZeroOccupancy) *allZeroOccupancy = haveMappedAtom && zeroOnly;
   TemplateStructure s;
   bool hasWanted = chain != nullptr || !atoms.empty();
   std::string wanted = chain ? *chain : (atoms.empty() ? "" : atoms[0].chain);
@@ -484,7 +492,7 @@ struct BuildOptions {
   bool atom37 = false;
   TemplatePolicy policy;
 };
-struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; bool dropped = false; };
+struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; const char* dropReason = nullptr; };
 
 // /^\s*(data_|#|loop_|_)/m over the first 4096 characters, and an _atom_site. anywhere: an mmCIF, not a PDB
 // (a line scan rather than std::regex's multiline, which older libstdc++ lacks)
@@ -506,12 +514,18 @@ inline bool looksLikeCif(const std::string& text) {
 inline Built buildTemplate(const BuildOptions& o) {
   TemplatePolicy read = o.policy;
   if (o.atom37) read.arginines = false;
-  TemplateStructure s = looksLikeCif(o.text) ? residuesFromCif(o.text, o.chain, read) : chainResidues(o.text, o.chain, read);
-  if (s.residues.empty())
+  bool allZeroOccupancy = false;
+  const bool mappedAf3 = o.policy.seqres && o.mapping && !o.mapping->empty();
+  TemplateStructure s = looksLikeCif(o.text)
+      ? residuesFromCif(o.text, o.chain, read, mappedAf3 ? &allZeroOccupancy : nullptr)
+      : chainResidues(o.text, o.chain, read);
+  if (s.residues.empty()) {
+    if (allZeroOccupancy) { Built b; b.dropReason = "all template atoms have zero occupancy"; return b; }
     throw std::runtime_error(o.chain == nullptr ? "that structure has no protein chain this can read" : "that structure has no chain " + *o.chain);
+  }
   if (o.policy.modified == 2)   // (chai1: a hit holding a residue outside its standard codes is dropped - buildTemplate)
     for (auto& r : s.residues)
-      if (!r.resName.empty() && r.resName != "UNK" && !isStandardAmino(r.resName)) { Built b; b.dropped = true; return b; }
+      if (!r.resName.empty() && r.resName != "UNK" && !isStandardAmino(r.resName)) { Built b; b.dropReason = "this model reads no hit with a modified residue"; return b; }
   IndexMap map;
   if (o.mapping) {
     std::map<int, int> byLabel;

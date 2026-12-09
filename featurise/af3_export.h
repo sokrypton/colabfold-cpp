@@ -178,8 +178,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     o.policy.modified = D.templateModified; o.policy.altlocFirst = D.templateAltlocFirst;
     o.policy.seqres = D.name == "alphafold3";   // (AF3 reads a template chain's whole sequence: an unresolved residue keeps its restype)
     Built b = buildTemplate(o);
-    if (b.dropped) {
-      out.said.push_back("template " + std::to_string(k) + ": " + p.label + " dropped (this model reads no hit with a modified residue)");
+    if (b.dropReason) {
+      out.said.push_back("template " + std::to_string(k) + ": " + p.label + " dropped (" + b.dropReason + ")");
       return std::optional<TemplateSlot>();
     }
     out.said.push_back("template " + std::to_string(k) + ": " + p.label + " -> query chain " + std::to_string(p.queryChain) + ", "
