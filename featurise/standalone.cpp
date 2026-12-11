@@ -184,12 +184,14 @@ ALIGNMENT (none by default: single sequence)
   --max-extra=1024         extra rows
   --seed=N                 seeds which rows are sampled (the first of the job's modelSeeds, else 0)
 
-TEMPLATES (one slot)
-  --template=<file>:<chain>[@<query chain>][+...]
-                           a PDB or mmCIF chain aligned to a query chain (0-based), '+' adding parts:
-                           --template=1brs.pdb:A@0+1brs.pdb:D@1  (not on monomer models 3-5)
+TEMPLATES (up to four independent slots)
+  --template=<slot>[,<slot>...]
+                           e.g. --template=closed.cif:A@0,open.cif:A@0 for two templates on query chain 0
+                           each slot takes a PDB or mmCIF chain. '+' joins different query chains in a slot,
+                           e.g. --template=1brs.pdb:A@0+1brs.pdb:D@1. Monomer models 3-5 are template-free.
+  --job=<job.json>         each protein's nth inline template contributes to the nth slot
   --template-search-chains=0,1
-                           with --search: the best hit for each listed chain
+                           with --search: the best hit for each listed chain contributes to the first slot
 
 FOLD
   --out=<path>             fold.pdb by default

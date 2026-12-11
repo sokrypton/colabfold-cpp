@@ -634,7 +634,7 @@ inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots) {
   return m;
 }
 
-// mergeAtom37Templates: AF2's one slot over a complex
+// mergeAtom37Templates: the chain parts of one AF2 template slot
 inline TemplateSlot mergeAtom37Templates(const std::vector<Built>& built, int tokens) {
   TemplateSlot m;
   m.slots = 37;
