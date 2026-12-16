@@ -39,11 +39,11 @@ def main():
             names.append(f"{path}:A@0")
             records.append(dict(mmcif=path.read_text(), queryIndices=[0, 1], templateIndices=[0, 1]))
 
-        def job(*chains):
+        def job(*chains, seed=0):
             sequences = [{"protein": {"id": chr(ord("A") + i), "sequence": "GS", "templates": templates}}
                          for i, templates in enumerate(chains)]
             path = root / "job.json"
-            path.write_text(json.dumps(dict(name="slots", modelSeeds=[0], dialect="alphafold3",
+            path.write_text(json.dumps(dict(name="slots", modelSeeds=[seed], dialect="alphafold3",
                                             version=1, sequences=sequences)))
             return f"--job={path}"
 
@@ -68,6 +68,22 @@ def main():
             arg = "--template=" + ",".join(names[:n])
             check_stack(export(seq, arg), empty, singles[:n])
             check_stack(export(job(records[:n])), empty, singles[:n])
+        # Dropout carries the effective seed without changing any template or MSA feature.
+        seeded = job(records, seed=71)
+        for flags, seed in [([seq], 0), ([seeded], 71), ([seeded, "--seed=4294967295"], 4294967295)]:
+            prepared = export(*flags, "--use-dropout")
+            assert prepared.pop("meta/dropout_seed") == ("m", (str(seed),))
+            assert prepared == export(*flags)
+        export(seq, "--use-dropout", model="multimer", reject="monomer")
+        for value in ["true", "false", ""]:
+            export(seq, "--use-dropout=" + value, reject="takes no value")
+        export(seq, "--use-dropout", "--seed", reject="seed")
+        export(seq, "--use-dropout", "--seed=7", "--seed=8", reject="seed")
+        for bad in [3.5, 4294967296]:
+            export(job(records, seed=bad), "--use-dropout", reject="seed")
+        for bad in ["", " ", "-1", "+7", "0x7", "7e0", "3.5", "4294967296", "nan"]:
+            export(seq, "--use-dropout", "--seed=" + bad, reject="seed")
+
         check_stack(export(seq, f"--template={names[0]},{names[0]}"), empty, [singles[0]] * 2)
         export(seq, f"--template={names[0]}", f"--template={names[1]}", reject="--template")
         # Empty separators have always been skipped, including a trailing comma after a single template.

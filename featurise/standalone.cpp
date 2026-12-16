@@ -304,7 +304,7 @@ TEMPLATES (up to four independent slots)
 FOLD
   --out=<path>             fold.pdb by default
   --recycles=N             N+1 passes (3)
-  --tolerance=<A>          stop early once a pass moves the structure less than this
+{dropout}  --tolerance=<A>          stop early once a pass moves the structure less than this
   --defaults               ColabFold 1.6.3's settings for the model where unset: monomer 3 recycles, 512 rows and
                            5,120 extra (models 1, 3, 4) or 1,024; multimer v3 20 recycles stopping at 0.5 A, 508
                            rows and 2,048 extra (models 1-3) or 1,152
@@ -495,6 +495,8 @@ A refusal is one line, 'Error: ...', and a nonzero exit. More: bioemu2/README.md
 // the help, its own command named as it was run (./cf-af3 from a checkout, cf-af3 on the PATH from LocalFold's wheel)
 static std::string helpFor(const std::string& port, const std::string& cmd) {
   std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
+  if (port == "af2") h.replace(h.find("{dropout}"), 9, AF2_DROPOUT ?
+    "  --use-dropout            monomer inference dropout (off). One --seed=N (uint32) seeds both MSA and dropout\n" : "");
   for (size_t at = h.find("{cmd}"); at != std::string::npos; at = h.find("{cmd}", at + cmd.size())) h.replace(at, 5, cmd);
   return h;
 }
@@ -814,6 +816,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
 }
 
 static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
+  if (run.args.has("use-dropout") && run.model.find("multimer") != std::string::npos)
+    throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   // --defaults: ColabFold's own settings for this model where the command sets none (run_defaults.h af2RunSettings)
   if (run.args.has("defaults")) {
     Af2RunDefaults d;
@@ -836,7 +840,8 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   std::vector<std::string> foldArgs = {"--weights=" + bundle};
   std::string warm = af2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
-  for (auto& f : run.foldFlags({"recycles"})) if (flagName(f) != "seed") foldArgs.push_back(f);   // (--seed: the alignment's)
+  // The exporter resolves --seed (including the job's modelSeeds fallback) once for both the alignment and dropout.
+  for (auto& f : run.foldFlags({"recycles"})) if (flagName(f) != "seed") foldArgs.push_back(f);
   std::vector<std::string> extra = {"--weights=" + bundle};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
   return runSinglePort(run, "af2", cifInput, extra, foldArgs, fold, argv0, featuriseAf2Into);
@@ -1047,6 +1052,8 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
     checkInputFlags(run.list);
     for (auto& a : run.list) {
       std::string n = flagName(a);
+      if (n == "use-dropout" && (name != "af2" || !AF2_DROPOUT || a != "--use-dropout"))
+        throw std::runtime_error(a + ": use --use-dropout with a supporting AF2 monomer backend");
       if (inputFlags().count(n) && !readsInput(name).count(n)) throw std::runtime_error(name + " takes no --" + n);
     }
     // (the ranks share one input directory - tempDir - and all but rank 0 leave after the first fold)

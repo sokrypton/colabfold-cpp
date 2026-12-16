@@ -5,7 +5,7 @@
 //
 //   af2-featurise <out dir> --weights=<checkpoint or export dir> (--job=<AF3 job> | --sequence=A:B)
 //                 [--a3m=<one or one a chain> [--paired-a3m=...] | --search] [--recycles=3] [--max-msa=512]
-//                 [--max-extra=1024] [--seed=0] [--msa-mask=0.15] [--template-pad=zero|gap] [--template=<file>:<chain>[@<chain>][+...][,...]] [--template-search-chains=]
+//                 [--max-extra=1024] [--seed=0] [--use-dropout] [--msa-mask=0.15] [--template-pad=zero|gap] [--template=<file>:<chain>[@<chain>][+...][,...]] [--template-search-chains=]
 #pragma once
 #include <array>
 #include <algorithm>
@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "af2_seed.h"
 #include "af3_export.h"
 #include "checkpoint.h"
 #include "weights_dir.h"
@@ -347,6 +348,15 @@ inline std::vector<std::string> af2TemplateSpecs(const Args& args) {
 
 inline Af2Export exportAf2(const Args& args) {
   Af2Export out;
+  // af2-featurise also runs without the standalone CLI's flag checks.
+  const bool dropout = args.has("use-dropout");
+  long long seed = -1;
+  for (const auto& flag : args.list) {
+    if (flag.rfind("--use-dropout=", 0) == 0) throw std::runtime_error("--use-dropout takes no value");
+    if (!dropout) continue;
+    if (flag == "--seed" || (flag.rfind("--seed=", 0) == 0 && !parseAf2DropoutSeed(flag.c_str() + 7, seed)))
+      throw std::runtime_error("--use-dropout takes one --seed=N between 0 and 4294967295");
+  }
   // --weights= names af3-any-model's checkpoint or a float32 export (weights_dir.h; --bundle= its old name)
   std::string bundleDir, weightsDir = args.option("weights");
   if (weightsDir.empty()) throw std::runtime_error("--weights=<dir> is required");
@@ -360,6 +370,7 @@ inline Af2Export exportAf2(const Args& args) {
   } else {
     isMultimer = readFile(weightsDir + "/model.idx").find("m meta/multimer 1") != std::string::npos;
   }
+  if (dropout && isMultimer) throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   std::string sequence = upper(trimWs(args.option("sequence")));
   // the templates the job carries inline, each with its mapping, lifted out before the reader sees the job
   std::vector<std::vector<JobTemplate>> jobTemplates;
@@ -382,7 +393,15 @@ inline Af2Export exportAf2(const Args& args) {
     if (!request.ligands.empty()) throw std::runtime_error("AlphaFold 2 folds protein chains only; this job has a ligand");
     if (!request.modifications.empty()) throw std::runtime_error("AlphaFold 2 folds the standard residues only; this job has a modified residue");
     const Json document = parseJson(text);
-    checkAf2Bonds(request, document.isArray() ? document.a.at(0) : document);
+    const Json& spec = document.isArray() ? document.a.at(0) : document;
+    checkAf2Bonds(request, spec);
+    // The general job reader floors fractional seeds. Do not silently change a dropout seed.
+    if (dropout && seed < 0 && job.hasSeed) {
+      const Json& seeds = *spec.get("modelSeeds");
+      const Json& first = seeds.isArray() ? seeds.a.at(0) : seeds;
+      if (!first.isNumber() || first.n != job.seed || first.n > 4294967295.)
+        throw std::runtime_error("--use-dropout expects an integer seed between 0 and 4294967295");
+    }
     checkConstraints(request.constraints, "", "AlphaFold 2");
     jobSeed = job.seed;
     // the page's rule (web/app.js): a job's own alignments are AlphaFold 3's and fold only with that lineage - refused
@@ -463,7 +482,10 @@ inline Af2Export exportAf2(const Args& args) {
   o.recycles = (int)jsNumberOf(args.option("recycles", "3"));
   o.maxMsa = (int)jsNumberOf(args.option("max-msa", "512"));
   o.maxExtra = (int)jsNumberOf(args.option("max-extra", "1024"));
-  o.seed = jsNumberOf(args.option("seed", jsNumber(jobSeed)));
+  if (dropout) {
+    o.seed = seed < 0 ? jobSeed : seed;
+    out.entries.m("meta/dropout_seed", o.seed);
+  } else o.seed = jsNumberOf(args.option("seed", jsNumber(jobSeed)));
   o.maskFraction = jsNumberOf(args.option("msa-mask", "0.15"));
   o.multimerClustering = isMultimer;    // (export_input.mjs: multimerClustering)
   Af2Features F = makeA3mFeatures(a3m, o);

@@ -4,5 +4,6 @@
 #pragma once
 namespace lf::standalone {
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**));
+inline bool AF2_DROPOUT = false;   // set by an AF2 port that implements inference-time dropout
 inline bool WIDE_TOKENS = false;   // set by an af3 port that folds tokens of over 24 atoms: the featuriser gets --wide-tokens
 }

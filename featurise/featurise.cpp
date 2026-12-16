@@ -77,7 +77,7 @@ static int af2Main(int argc, char** argv) {
   lf::Args args(list);
   try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty()) {
-    fprintf(stderr, "usage: af2-featurise <out dir> (--bundle=<dir> | --weights=<dir>) (--job=<job.json> | --sequence=...)\n");
+    fprintf(stderr, "usage: af2-featurise <out dir> --weights=<dir> (--job=<job.json> | --sequence=...) [--seed=N] [--use-dropout]\n");
     return 1;
   }
   try {
