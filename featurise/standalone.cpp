@@ -849,8 +849,10 @@ static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>
       throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-" + p.port + " --server=<dir> --job=...");
   const std::string dir = run.args.option("serve");
   fetch::makeDirs(dir);
+  // (with what the server's own defaults need - a steered default sampler, its steering tables - since a client's command
+  // need not name them)
   std::string featuriser;
-  for (auto& f : extra) featuriser += f + "\n";
+  for (auto& f : plus(extra, p.lineExtra(run.args))) featuriser += f + "\n";
   writeText(dir + "/featurise", featuriser);
   writeText(dir + "/port", p.port + "\n");
   writeText(dir + "/model", run.model + "\n");
