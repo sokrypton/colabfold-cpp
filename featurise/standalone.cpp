@@ -33,18 +33,18 @@ static const std::set<std::string>& cifDisallowedFlags() {
   return s;
 }
 
-static bool isCifJob(const std::vector<std::string>& flags, std::string* jobOut = nullptr) {
+static bool normalizedJob(const std::vector<std::string>& flags, std::string* jobOut = nullptr) {
   Args a(flags);
   const std::string job = a.option("job");
   if (jobOut) *jobOut = job;
-  return !job.empty() && lf::input::isCifPath(job);
+  return !job.empty() && (lf::input::isCifPath(job) || !a.option("prepared").empty());
 }
 
 static void checkNonCifFlags(const std::vector<std::string>& flags) {
   for (const auto& f : flags) {
     const std::string n = flagName(f);
     if (n == "max-template-date" || n == "prepared" || n == "physicality")
-      throw std::runtime_error("--" + n + " requires a CIF --job");
+      throw std::runtime_error("--" + n + " requires a CIF --job or JSON --job with --prepared");
   }
 }
 
@@ -72,7 +72,7 @@ static void checkCifJobFlags(const std::vector<std::string>& flags, const std::s
     throw std::runtime_error("Unsupported --physicality mode: " + phys);
 }
 
-// Prepare a CIF --job inside `dir` (one process, shared CcdFile index) and return
+// Normalize a CIF or explicitly --prepared JSON job inside `dir` (one process, shared CcdFile index) and return
 // rewritten featuriser flags pointing at `dir/job.json`.
 static std::vector<std::string> prepareCifInDir(const std::vector<std::string>& flags, const std::string& dir,
                                                 const std::string& port, const std::string& model,
@@ -144,7 +144,7 @@ INPUT
                            an AlphaFold 3 job JSON (either dialect) or an annotated input.cif (.cif/.cif.gz): proteins,
                            DNA, RNA, ligands (CCD or SMILES), ions, glycans, modified residues and bases, covalent
                            bonds, inline alignments and templates, userCCD, modelSeeds
-  --prepared=<path>        with a CIF --job, also save the normalized prepared CIF
+  --prepared=<path>        normalize the JSON/CIF job, preserve its annotations and save its prepared CIF
   --max-template-date=DATE with a CIF --job, filter inline templates by release date (YYYY-MM-DD)
   --sequence=<A>:<B>       the chains, joined by ':'
   --kinds=protein,dna,rna  each chain's kind, in order (protein when absent)
@@ -768,7 +768,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     if (p.port == "af2" && Args(l.feat).has("use-dropout") && run.model.find("multimer") != std::string::npos)
       throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
     for (auto& f : command) l.feat.push_back(f);   // (after the line's own, which win: a featuriser reads a flag's first)
-    l.cif = isCifJob(l.feat);
+    l.cif = normalizedJob(l.feat);
     if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
     else checkNonCifFlags(l.feat);
     lines.push_back(l);
@@ -870,6 +870,11 @@ static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>
   // (with what the server's own defaults need - a steered default sampler, its steering tables - since a client's command
   // need not name them)
   std::string featuriser;
+  // AF2 consumes these in both preparation and inference; client overrides come first.
+  if (p.port == "af2")
+    for (auto& f : run.list)
+      if (flagName(f) == "recycles" || flagName(f) == "use-dropout" || flagName(f) == "seed")
+        featuriser += f + "\n";
   for (auto& f : plus(extra, p.lineExtra(run.args))) featuriser += f + "\n";
   writeText(dir + "/featurise", featuriser);
   writeText(dir + "/port", p.port + "\n");
@@ -905,7 +910,7 @@ static int serverClient(Run& run, const PortSpec& p) {
     throw std::runtime_error(dir + " serves " + model + ", not " + run.model + " (one model a server)");
   if (!run.args.option("a3m").empty() && readsNoAlignment(p.port, model))
     throw std::runtime_error(model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
-  const bool cifInput = isCifJob(run.list);
+  const bool cifInput = normalizedJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, p.port);
   else checkNonCifFlags(run.list);
   if (p.port == "af2" && run.args.has("use-dropout") && model.find("multimer") != std::string::npos)
@@ -1015,7 +1020,7 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   const PortSpec& p = portSpec("af3");
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
-  const bool cifInput = !many && isCifJob(run.list);
+  const bool cifInput = !many && normalizedJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "af3");
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af3");
@@ -1052,7 +1057,7 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
     run.list = list; run.args = Args(run.list);
   }
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
-  const bool cifInput = !many && isCifJob(run.list);
+  const bool cifInput = !many && normalizedJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "af2");
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af2");
@@ -1075,7 +1080,7 @@ static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("a3m").empty() && readsNoAlignment("ef2", run.model))    // (before fetching)
     throw std::runtime_error(run.model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
-  const bool cifInput = !many && isCifJob(run.list);
+  const bool cifInput = !many && normalizedJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "ef2");
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "ef2");
@@ -1098,7 +1103,7 @@ static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
   const PortSpec& p = portSpec("bioemu2");
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
-  const bool cifInput = !many && isCifJob(run.list);
+  const bool cifInput = !many && normalizedJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "bioemu2");
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "bioemu2");
