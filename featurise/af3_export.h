@@ -27,6 +27,7 @@
 #include "job.h"
 #include "msa.h"
 #include "pdb.h"
+#include "smiles_standardise.h"
 #include "tables.h"
 #include "search.h"
 #include "templates.h"
@@ -839,6 +840,20 @@ inline Af3Export exportAf3(const Args& args) {
   // the components: the request's (the page's own resolution), then --ligands / --modify
   FeaturiseOptions o;
   std::string kinds = args.option("kinds");
+  // Boltz-2 standardises an affinity binder's SMILES (smiles_standardise.h) before both of its passes, so its charges,
+  // hydrogens and atom names are the standardised molecule's: the binder is --affinity=<chain> on the first featurisation
+  // and --affinity-binder=<chain> on the second, ligand k being chain polymers + k + 1
+  const std::string binderChain = !args.option("affinity-binder").empty() ? args.option("affinity-binder") : args.option("affinity");
+  const int binderLigand = familyName == "boltz2" && !binderChain.empty()
+      ? affinityChainAsym(binderChain) - (int)splitNonEmpty(sequence, ':').size() - 1 : -1;
+  auto smilesLigand = [&](std::string smiles, const std::string& code) {
+    if ((int)o.ligands.size() == binderLigand) {
+      const std::string written = smiles;
+      smiles = chem::standardisedSmiles(smiles);
+      if (smiles != written) out.said.push_back("affinity: the binder standardised as Boltz-2 does, " + written + " -> " + smiles);
+    }
+    o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(smiles, code)) : chem::smilesComponent(smiles, code));
+  };
   if (haveJob) {
     for (auto& l : request.ligands) {
       if (l.kind == LigandRef::Code) o.ligands.push_back(components.get(l.code));
@@ -847,7 +862,7 @@ inline Af3Export exportAf3(const Args& args) {
         for (auto& c : l.codes) parts.push_back(components.get(c));
         o.ligands.push_back(ligandChain(parts));
       } else {
-        o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code)) : chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code));
+        smilesLigand(l.smiles, l.code.empty() ? "LIG" : l.code);
       }
     }
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
@@ -863,7 +878,7 @@ inline Af3Export exportAf3(const Args& args) {
     for (auto& s : list) {        // nameSmilesLigands: one name a distinct SMILES
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
-      o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(s, ligandName(at))) : chem::smilesComponent(s, ligandName(at)));
+      smilesLigand(s, ligandName(at));
     }
   }
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
