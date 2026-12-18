@@ -215,7 +215,8 @@ FOLD
   --affinity=<chain>       boltz2: that ligand's binding affinity as genuine Boltz-2 predicts it - a second pass over
                            the best sample cropped around the ligand (256 tokens; 5 recycles, 200 steps, 3 samples),
                            then Boltz-2's affinity head on the best-ipTM sample: <out>_affinity.json (log10 IC50 in
-                           uM, the binder probability). On a resident server, each job's flag (--server=<dir>)
+                           uM, the binder probability). On a resident server, each job's flag (--server=<dir>); in a
+                           --batch, a line's, or the command's for every line that names none
   --motif=<file>           each diffusion step's denoised estimate has these atoms put at these coordinates - lines
                            "<token> <atom> <x> <y> <z>" (a token 0-based, or -<asym id> for a whole chain, a ligand's
                            atoms found by name), at least three; the target is fitted rigidly onto the estimate's own
@@ -648,7 +649,7 @@ static const PortSpec& portSpec(const std::string& port) {
   static const PortSpec AF3 = {"af3",
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "msa-draw", "recycle-tolerance",
-       "save-embeddings", "save-distogram", "chai-second-order", "frames"}),
+       "save-embeddings", "save-distogram", "chai-second-order", "frames", "affinity"}),
       {}, false, featuriseAf3Into};
   // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
   static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
@@ -768,6 +769,9 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     if (p.port == "af2" && Args(l.feat).has("use-dropout") && run.model.find("multimer") != std::string::npos)
       throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
     for (auto& f : command) l.feat.push_back(f);   // (after the line's own, which win: a featuriser reads a flag's first)
+    // --affinity on the command: every line's binder, where the line names none (Boltz-2 screening one target's ligands)
+    if (!run.args.option("affinity").empty() && Args(l.job).option("affinity").empty())
+      l.job.push_back("--affinity=" + run.args.option("affinity"));
     l.cif = isCifJob(l.feat);
     if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
     else checkNonCifFlags(l.feat);
@@ -908,7 +912,6 @@ static int serverClient(Run& run, const PortSpec& p) {
   const bool cifInput = isCifJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, p.port);
   else checkNonCifFlags(run.list);
-  if (cifInput && !run.args.option("affinity").empty()) throw std::runtime_error("--affinity takes a JSON job or a sequence, not an mmCIF");
   if (p.port == "af2" && run.args.has("use-dropout") && model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   // the featuriser's flags for the server's model, as the server wrote them (an older cf-af3's: AlphaFold 3's own)
@@ -976,7 +979,8 @@ static void manyFoldsChecks(const Run& run) {
 static int manyFolds(Run& run, const PortSpec& p, const std::vector<std::string>& foldArgs,
                      const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("serve").empty()) return serveHere(run, p, without(foldArgs, {"out", "batch"}), extra, fold, argv0);
-  if (!run.args.option("batch").empty()) return servedBatch(run, p, without(foldArgs, {"out", "batch"}), extra, fold, argv0);
+  // (--affinity is each job's, never a server's: a batch hands the command's to every line that names none - servedBatch)
+  if (!run.args.option("batch").empty()) return servedBatch(run, p, without(foldArgs, {"out", "batch", "affinity"}), extra, fold, argv0);
   return -1;
 }
 
@@ -1028,8 +1032,6 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (WIDE_TOKENS) extra.push_back("--wide-tokens");
   for (auto& f : ccdFlag(run)) extra.push_back(f);
   if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;
-  // --affinity (boltz2): the port featurises the input a second time, cropped around the ligand (affinityFeaturise)
-  if (!run.args.option("affinity").empty() && cifInput) throw std::runtime_error("--affinity takes a JSON job or a sequence, not an mmCIF");
   foldArgs.push_back("--out=" + run.out);
   return runSinglePort(run, "af3", cifInput, extra, foldArgs, fold, argv0, featuriseAf3Into);
 }
