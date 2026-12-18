@@ -8,8 +8,10 @@ namespace lf::standalone {
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**));
 inline bool AF2_DROPOUT = false;   // set by an AF2 port that implements inference-time dropout
 inline bool WIDE_TOKENS = false;
-// Boltz-2's affinity pass (cpp/featurise/boltz_affinity.h): set by the job front end, which holds the input's flags -
-// featurises the input again, cropped around `binder` from the first fold's best sample (`coords`, float32 tokens x
-// dense x 3), and returns the directory it wrote. Unset when the fold was handed a featurised directory.
-inline std::function<std::string(const std::string& coords, const std::string& binder)> AFFINITY_FEATURISE;   // set by an af3 port that folds tokens of over 24 atoms: the featuriser gets --wide-tokens
+// Boltz-2's affinity pass (cpp/featurise/boltz_affinity.h): the input folded in `first` featurised again, cropped around
+// `binder` from the first fold's best sample (`coords`, float32 tokens x dense x 3), from the flags its featurisation
+// recorded there (affinity.args: any featurisation given --affinity writes it) - so a cold fold, a resident server and a
+// featurised directory all take the pass. Returns the directory it wrote; throws, naming why, where it cannot. With no
+// `coords` it featurises nothing: it only checks that `first` can take the pass for `binder` (before the first fold).
+std::string affinityFeaturise(const std::string& first, const std::string& coords, const std::string& binder);
 }

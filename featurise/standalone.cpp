@@ -215,7 +215,7 @@ FOLD
   --affinity=<chain>       boltz2: that ligand's binding affinity as genuine Boltz-2 predicts it - a second pass over
                            the best sample cropped around the ligand (256 tokens; 5 recycles, 200 steps, 3 samples),
                            then Boltz-2's affinity head on the best-ipTM sample: <out>_affinity.json (log10 IC50 in
-                           uM, the binder probability)
+                           uM, the binder probability). On a resident server, each job's flag (--server=<dir>)
   --motif=<file>           each diffusion step's denoised estimate has these atoms put at these coordinates - lines
                            "<token> <atom> <x> <y> <z>" (a token 0-based, or -<asym id> for a whole chain, a ligand's
                            atoms found by name), at least three; the target is fitted rigidly onto the estimate's own
@@ -908,6 +908,7 @@ static int serverClient(Run& run, const PortSpec& p) {
   const bool cifInput = isCifJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, p.port);
   else checkNonCifFlags(run.list);
+  if (cifInput && !run.args.option("affinity").empty()) throw std::runtime_error("--affinity takes a JSON job or a sequence, not an mmCIF");
   if (p.port == "af2" && run.args.has("use-dropout") && model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   // the featuriser's flags for the server's model, as the server wrote them (an older cf-af3's: AlphaFold 3's own)
@@ -1027,30 +1028,14 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (WIDE_TOKENS) extra.push_back("--wide-tokens");
   for (auto& f : ccdFlag(run)) extra.push_back(f);
   if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;
-  // --affinity (boltz2): the port featurises the input a second time, cropped around the ligand from its first fold
-  // (boltz_affinity.h) - with the command's own input flags, the search the first featurisation saved (--searched) in
-  // place of a new one, and no templates (Boltz's affinity pass has none)
-  if (!run.args.option("affinity").empty()) {
-    if (cifInput) throw std::runtime_error("--affinity takes a JSON job or a sequence, not an mmCIF");
-    AFFINITY_FEATURISE = [list = run.list, extra](const std::string& coords, const std::string& binder) {
-      const std::string first = coords.substr(0, coords.rfind('/')), dir = first + "/affinity";
-      const bool searched = std::ifstream(first + "/search.a3m").good() || std::ifstream(first + "/search.unpaired.a3m").good();
-      std::vector<std::string> flags = {dir};
-      for (auto& f : list) {
-        const std::string n = flagName(f);
-        if (n == "template" || n == "search-templates" || n == "template-search-chains" || (n == "search" && searched)) continue;
-        flags.push_back(f);
-      }
-      if (searched) flags.push_back("--searched=" + first);
-      for (auto& e : extra) flags.push_back(e);
-      flags.push_back("--affinity-coords=" + coords);
-      flags.push_back("--affinity-binder=" + binder);
-      featuriseAf3Into(Args(flags), dir);
-      return dir;
-    };
-  }
+  // --affinity (boltz2): the port featurises the input a second time, cropped around the ligand (affinityFeaturise)
+  if (!run.args.option("affinity").empty() && cifInput) throw std::runtime_error("--affinity takes a JSON job or a sequence, not an mmCIF");
   foldArgs.push_back("--out=" + run.out);
   return runSinglePort(run, "af3", cifInput, extra, foldArgs, fold, argv0, featuriseAf3Into);
+}
+
+std::string affinityFeaturise(const std::string& first, const std::string& coords, const std::string& binder) {
+  return featuriseAffinityPass(first, coords, binder);
 }
 
 static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
