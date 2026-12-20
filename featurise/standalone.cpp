@@ -915,7 +915,15 @@ static int serverClient(Run& run, const PortSpec& p) {
   std::vector<std::string> extra;
   if (fetch::exists(dir + "/featurise")) {
     std::istringstream in(readFile(dir + "/featurise"));
-    for (std::string l; std::getline(in, l);) if (!l.empty()) extra.push_back(l);
+    for (std::string l; std::getline(in, l);) {
+      if (l.empty()) continue;
+      // a server setting the client names itself is the client's: AF2's featuriser refuses a second --seed under dropout
+      const std::string n = flagName(l);
+      if ((n == "recycles" || n == "seed" || n == "use-dropout") &&
+          std::any_of(run.list.begin(), run.list.end(), [&](const std::string& f) { return flagName(f) == n; }))
+        continue;
+      extra.push_back(l);
+    }
   } else {
     extra = {"--no-weights", "--family=" + model};
     if (WIDE_TOKENS) extra.push_back("--wide-tokens");
