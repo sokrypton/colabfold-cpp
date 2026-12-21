@@ -231,6 +231,30 @@ class Af3BondPolicyTest(unittest.TestCase):
         a = names.index('S')  # RF3 atomized-element naming.
         self.assertEqual((matrix[n*a+6], matrix[n*6+a]), (1, 1))
 
+    def test_rf3_backbone_does_not_move_atomized_residue_out_of_ligand_unit(self):
+        # A sidechain linked to a ligand also has ordinary backbone neighbors.
+        # The order and direction of struct_conn rows carry no unit information.
+        job = request(atoms=('C', 'N'), topology=True)
+        job['sequences'].append({'ligand': dict(id='L', ccdCodes=['LIG'])})
+        job['userCCD'] = ("data_LIG\n_chem_comp.id LIG\n_chem_comp.type NON-POLYMER\n"
+                          "loop_\n_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n"
+                          "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n_chem_comp_atom.pdbx_model_Cartn_y_ideal\n"
+                          "_chem_comp_atom.pdbx_model_Cartn_z_ideal\nC1 C 0 0 0\n")
+        backbone, = job['bondedAtomPairs']
+        ligand = [['A', 1, 'SG'], ['L', 1, 'C1']]
+        job['bondedAtomTypes'].append('covale')
+        job['bondedAtomOrders'].append('sing')
+        for reverse, ligand_first in itertools.product((False, True), repeat=2):
+            with self.subTest(reverse=reverse, ligand_first=ligand_first):
+                pair = ligand[::-1] if reverse else ligand
+                job['bondedAtomPairs'] = [pair, backbone] if ligand_first else [backbone, pair]
+                result = self.export(job, 'rosettafold3')
+                # The six atom tokens join L and keep their polymer entity.
+                # The second Cys stays on A.
+                self.assertEqual(list(integers(result, 'batch.asymId')), [2] * 6 + [1, 2])
+                self.assertEqual(list(integers(result, 'batch.entityId')), [1] * 7 + [2])
+                self.assertEqual(list(integers(result, 'batch.symId')), [2] * 6 + [1, 1])
+
     def test_openbind_annotated_reversed_and_cyclic_peptides(self):
         for sequence, positions in [('CC', (1, 2)), ('CAC', (1, 3))]:
             for reverse in (False, True):

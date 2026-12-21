@@ -1378,8 +1378,6 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   b.msa.assign((size_t)sequences * tokens, 0);
   b.msaMask.assign((size_t)sequences * tokens, 1);
   b.deletionMatrix.assign((size_t)sequences * tokens, 0);
-  // ...and moves it into the ligand's unit: the ligand's asym, the entity's next copy (featurise.js; every declared bond
-  // with an atomised end is walked, as af3-any-model's loop does)
   // rf3: ligand chains a declared bond joins are one unit (atomworks' pn_unit): one asym_id - the first chain's - and an
   // entity of their own, copies counted per entity in chain order (featurise.js)
   if (o.atomizeLigandBonded && ligands.size() > 1) {
@@ -1414,27 +1412,24 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   }
   if (!ligandBonded.empty()) {
     std::vector<int> residueStart; { int at = 0; for (auto& c : chains) { residueStart.push_back(at); at += (int)c.size(); } }
-    std::set<std::pair<int, int>> atomised;
-    for (auto& lb : ligandBonded) atomised.insert({lb.chain, lb.position});
-    // one move a residue, to the unit of its LAST declared bond (atomworks reassigns at each bond, in the job's order),
-    // and its copy its unit's rank within its entity: by the unit, then in chain order (featurise.js)
+    // Only polymer-ligand links assign the ligand unit. A peptide bond at
+    // the same residue must neither move it back nor consume a copy number.
+    // One move a residue, to the unit of its LAST declared polymer-ligand bond
+    // (atomworks reassigns at each bond, in the job's order), and its copy its
+    // unit's rank within its entity: by the unit, then in chain order (featurise.js)
     struct Move { int chain, position, ligand, unit; };
     std::vector<Move> moves;
-    for (auto& bond : o.bonds) {
-      bool fromAtomised = atomised.count({bond.from.asym, bond.from.residue}) > 0;
-      const BondEnd& p = fromAtomised ? bond.from : bond.to;
-      const BondEnd& other = fromAtomised ? bond.to : bond.from;
-      if (!atomised.count({p.asym, p.residue})) continue;
-      moves.erase(std::remove_if(moves.begin(), moves.end(), [&](const Move& m) { return m.chain == p.asym && m.position == p.residue; }), moves.end());
-      const int ligandAt = other.asym - (int)chains.size();   // (the unit it joins: its ligand's asym_id, merged above or not)
-      const int unit = ligandAt >= 0 && ligandAt < (int)ligandStart.size() ? b.asymId[ligandStart[ligandAt]] : other.asym + 1;
-      moves.push_back({p.asym, p.residue, other.asym, unit});
+    for (const auto& lb : ligandBonded) {
+      moves.erase(std::remove_if(moves.begin(), moves.end(), [&](const Move& m) { return m.chain == lb.chain && m.position == lb.position; }), moves.end());
+      const int ligandAt = lb.ligand - (int)chains.size();   // (the unit it joins: its ligand's asym_id, merged above or not)
+      const int unit = ligandAt >= 0 && ligandAt < (int)ligandStart.size() ? b.asymId[ligandStart[ligandAt]] : lb.ligand + 1;
+      moves.push_back({lb.chain, lb.position, lb.ligand, unit});
     }
     std::stable_sort(moves.begin(), moves.end(), [](const Move& a, const Move& b) {
       return a.unit != b.unit ? a.unit < b.unit : a.chain != b.chain ? a.chain < b.chain : a.position < b.position;
     });
     std::map<std::pair<int, int>, int> newSym;
-    for (auto& mv : moves) {
+    for (const auto& mv : moves) {
       int residue = residueStart[mv.chain] + mv.position - 1;
       const ModifiedSpan* span = nullptr;
       for (auto& sp : b.modifiedSpans) if (sp.residue == residue) { span = &sp; break; }
