@@ -71,7 +71,7 @@ struct FeaturiseOptions {
   bool annotatedPolymerBonds = false;             // AF3/IntelliFold: retain non-implicit annotated polymer links
   bool atomizedTopologyBonds = false;             // OpenBind annotated graph: both endpoints must be atomized
   std::map<int, std::vector<int>> modelResidueNumbers;  // one-based asym ID -> model positions, including crop gaps
-  std::vector<std::string> chainKinds;
+  std::vector<std::string> chainKinds, chainIds;
   bool symmetriseBonds = false, centreRefConformers = false, paddedAtomKeys = false, qblockAtomKeys = false;
   bool rawLastConformer = false;
   int declaredPolymerBonds = 0;
@@ -1414,35 +1414,47 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     std::vector<int> residueStart; { int at = 0; for (auto& c : chains) { residueStart.push_back(at); at += (int)c.size(); } }
     // Only polymer-ligand links assign the ligand unit. A peptide bond at
     // the same residue must neither move it back nor consume a copy number.
-    // One move a residue, to the unit of its LAST declared polymer-ligand bond
-    // (atomworks reassigns at each bond, in the job's order), and its copy its
-    // unit's rank within its entity: by the unit, then in chain order (featurise.js)
-    struct Move { int chain, position, ligand, unit; };
-    std::vector<Move> moves;
-    for (const auto& lb : ligandBonded) {
-      moves.erase(std::remove_if(moves.begin(), moves.end(), [&](const Move& m) { return m.chain == lb.chain && m.position == lb.position; }), moves.end());
-      const int ligandAt = lb.ligand - (int)chains.size();   // (the unit it joins: its ligand's asym_id, merged above or not)
-      const int unit = ligandAt >= 0 && ligandAt < (int)ligandStart.size() ? b.asymId[ligandStart[ligandAt]] : lb.ligand + 1;
-      moves.push_back({lb.chain, lb.position, lb.ligand, unit});
-    }
-    std::stable_sort(moves.begin(), moves.end(), [](const Move& a, const Move& b) {
-      return a.unit != b.unit ? a.unit < b.unit : a.chain != b.chain ? a.chain < b.chain : a.position < b.position;
-    });
-    std::map<std::pair<int, int>, int> newSym;
-    for (const auto& mv : moves) {
+    // A residue bridging two ligands takes the unit of its last declared
+    // polymer-ligand bond (AtomWorks reassigns at each bond, in job order).
+    std::map<int, int> destinations;
+    for (const auto& mv : ligandBonded) {
       int residue = residueStart[mv.chain] + mv.position - 1;
       const ModifiedSpan* span = nullptr;
       for (auto& sp : b.modifiedSpans) if (sp.residue == residue) { span = &sp; break; }
       if (!span) continue;
-      int entity = b.entityId[span->from];
-      std::pair<int, int> key{entity, mv.unit};
-      if (!newSym.count(key)) {
-        int most = 0;
-        for (int t = 0; t < tokens; ++t) if (b.entityId[t] == entity) most = std::max(most, b.symId[t]);
-        newSym[key] = most + 1;
-      }
-      for (int t = span->from; t < span->from + span->count; ++t) { b.asymId[t] = mv.unit; b.symId[t] = newSym[key]; }
+      const int ligandAt = mv.ligand - (int)chains.size();   // (the unit it joins: its ligand's asym_id, merged above or not)
+      const int asym = ligandAt >= 0 && ligandAt < (int)ligandStart.size() ? b.asymId[ligandStart[ligandAt]] : mv.ligand + 1;
+      destinations[residue] = asym;
     }
+    for (auto& span : b.modifiedSpans) {
+      auto it = destinations.find(span.residue);
+      if (it != destinations.end())
+        std::fill_n(b.asymId.begin() + span.from, span.count, it->second);
+    }
+
+    // AtomWorks get_within_entity_idx numbers the final distinct unit
+    // identifiers within each entity. A fully moved chain leaves no copy
+    // behind, and two bonds to the same merged ligand share a copy.
+    std::map<int, std::set<std::string>> members;
+    for (int t = 0; t < tokens; ++t) {
+      int source = b.outputAsymId[t] - 1;
+      if (source >= (int)chains.size() && source < (int)o.chainIds.size())
+        members[b.asymId[t]].insert(o.chainIds[source] + "_1");
+    }
+    std::map<int, std::string> names;
+    for (int i = 0; i < (int)o.chainIds.size(); ++i) {
+      if (!members.count(i + 1)) names[i + 1] = o.chainIds[i] + "_1";
+      else for (const auto& id : members[i + 1]) names[i + 1] += (names[i + 1].empty() ? "" : ",") + id;
+    }
+    using Unit = std::pair<std::string, int>;
+    std::map<int, std::map<Unit, int>> copies;
+    auto unit = [&](int t) { return Unit{names[b.asymId[t]], b.asymId[t]}; };
+    for (int t = 0; t < tokens; ++t) if (b.seqMask[t]) copies[b.entityId[t]][unit(t)] = 0;
+    for (auto& entity : copies) {
+      int count = 0;
+      for (auto& entry : entity.second) entry.second = ++count;
+    }
+    for (int t = 0; t < tokens; ++t) if (b.seqMask[t]) b.symId[t] = copies[b.entityId[t]][unit(t)];
   }
   // rf3's asym_ids are dense: atomworks ranks the pn_unit_iids, so a merged ligand chain leaves no hole (featurise.js)
   if (o.atomizeLigandBonded) {

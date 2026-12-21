@@ -244,10 +244,12 @@ class Af3BondPolicyTest(unittest.TestCase):
     def test_rf3_copy_is_shared_only_within_the_merged_ligand_unit(self):
         # Symmetry copies count instances of an entity. Links from two
         # residues into one joined ligand must reuse the same copy.
-        for joined in (False, True):
-            with self.subTest(joined=joined):
+        for joined, reverse in itertools.product((False, True), repeat=2):
+            with self.subTest(joined=joined, reverse=reverse):
                 job = self.rf3_ligand_job()
                 job['sequences'].append({'ligand': dict(id='M', ccdCodes=['LIG'])})
+                if reverse:
+                    job['sequences'][1:] = job['sequences'][1:][::-1]
                 links = job['bondedAtomPairs']
                 links.extend([[['A', 1, 'SG'], ['L', 1, 'C1']], [['A', 2, 'SG'], ['M', 1, 'C1']]])
                 if joined:
@@ -261,7 +263,9 @@ class Af3BondPolicyTest(unittest.TestCase):
                 polymer = [i for i, e in enumerate(entity) if e == 1]
                 self.assertEqual(len(polymer), 13)
                 self.assertEqual({asym[i] for i in polymer}, {1} if joined else {1, 2})
-                self.assertEqual({sym[i] for i in polymer}, {2} if joined else {2, 3})
+                # Both residues move, so no unit named A survives. AtomWorks
+                # numbers L and M by their final identifiers, even for M,L input.
+                self.assertEqual([sym[i] for i in polymer], [1] * 6 + [1 if joined else 2] * 7)
 
     def test_rf3_backbone_does_not_move_atomized_residue_out_of_ligand_unit(self):
         # A sidechain linked to a ligand also has ordinary backbone neighbors.
