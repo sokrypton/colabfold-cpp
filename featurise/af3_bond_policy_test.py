@@ -231,15 +231,42 @@ class Af3BondPolicyTest(unittest.TestCase):
         a = names.index('S')  # RF3 atomized-element naming.
         self.assertEqual((matrix[n*a+6], matrix[n*6+a]), (1, 1))
 
-    def test_rf3_backbone_does_not_move_atomized_residue_out_of_ligand_unit(self):
-        # A sidechain linked to a ligand also has ordinary backbone neighbors.
-        # The order and direction of struct_conn rows carry no unit information.
+    @staticmethod
+    def rf3_ligand_job():
         job = request(atoms=('C', 'N'), topology=True)
         job['sequences'].append({'ligand': dict(id='L', ccdCodes=['LIG'])})
         job['userCCD'] = ("data_LIG\n_chem_comp.id LIG\n_chem_comp.type NON-POLYMER\n"
                           "loop_\n_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n"
                           "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n_chem_comp_atom.pdbx_model_Cartn_y_ideal\n"
                           "_chem_comp_atom.pdbx_model_Cartn_z_ideal\nC1 C 0 0 0\n")
+        return job
+
+    def test_rf3_copy_is_shared_only_within_the_merged_ligand_unit(self):
+        # Symmetry copies count instances of an entity. Links from two
+        # residues into one joined ligand must reuse the same copy.
+        for joined in (False, True):
+            with self.subTest(joined=joined):
+                job = self.rf3_ligand_job()
+                job['sequences'].append({'ligand': dict(id='M', ccdCodes=['LIG'])})
+                links = job['bondedAtomPairs']
+                links.extend([[['A', 1, 'SG'], ['L', 1, 'C1']], [['A', 2, 'SG'], ['M', 1, 'C1']]])
+                if joined:
+                    links.append([['L', 1, 'C1'], ['M', 1, 'C1']])
+                job['bondedAtomTypes'] = ['covale'] * len(links)
+                job['bondedAtomOrders'] = ['sing'] * len(links)
+                result = self.export(job, 'rosettafold3')
+                asym = integers(result, 'batch.asymId')
+                entity = integers(result, 'batch.entityId')
+                sym = integers(result, 'batch.symId')
+                polymer = [i for i, e in enumerate(entity) if e == 1]
+                self.assertEqual(len(polymer), 13)
+                self.assertEqual({asym[i] for i in polymer}, {1} if joined else {1, 2})
+                self.assertEqual({sym[i] for i in polymer}, {2} if joined else {2, 3})
+
+    def test_rf3_backbone_does_not_move_atomized_residue_out_of_ligand_unit(self):
+        # A sidechain linked to a ligand also has ordinary backbone neighbors.
+        # The order and direction of struct_conn rows carry no unit information.
+        job = self.rf3_ligand_job()
         backbone, = job['bondedAtomPairs']
         ligand = [['A', 1, 'SG'], ['L', 1, 'C1']]
         job['bondedAtomTypes'].append('covale')
