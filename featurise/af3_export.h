@@ -1021,6 +1021,7 @@ inline Af3Export exportAf3(const Args& args) {
     o.ccdLigandRestype = o.ccdRestype && args.option("template-slots").empty();   // (--template-slots: a training entry)
   }
   o.unresolvedLeavingAtoms = D.unresolvedLeavingAtoms; o.ligandMsaUnk = D.ligandMsaUnk;
+  o.ligandResidueRestype = D.ligandResidueRestype;
   o.atomizeLigandBonded = D.atomizeLigandBonded; o.declaredBondCharge = D.declaredBondCharge;
   o.proteinOnlyMsa = D.proteinOnlyMsa; o.zeroDeletions = D.zeroDeletions; o.profileOverAllRows = D.profileOverAllRows;
   o.translateConformers = D.translateConformers; o.conformerSeed = jsParseFloat(args.option("seed", "20260831"));
