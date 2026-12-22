@@ -1,7 +1,9 @@
 // Offline BioEmu2 parity regression tests (Bugs #1, #3a): no CCD files, weights, or GPU required.
-// c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/bioemu2_parity_test.cpp -ldl -o /tmp/opencode/bioemu2_parity_test
+// c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/bioemu2_parity_test.cpp -ldl -o /tmp/bioemu2_parity_test && /tmp/bioemu2_parity_test
 #include "bioemu2_export.h"
 #include <cassert>
+#include <cstdlib>
+#include <filesystem>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -70,7 +72,11 @@ static int runHeteromerMsaTest() {
 static int runModelOriginTest() {
   // Bug #3a: modelResidueNumbering with non-1 origin [5, 6, 14] must preserve chain origin 0
   // (residue_index = [0, 1, 9]), not shift by +4 to [4, 5, 13].
-  const std::string jobPath = "/tmp/opencode/bioemu2_parity_test_job.json";
+  // a fresh private directory for the job and the export (the test may run anywhere, several at once)
+  std::string pattern = (std::filesystem::temp_directory_path() / "bioemu2_parity_XXXXXX").string();
+  if (!mkdtemp(pattern.data())) throw std::runtime_error("cannot make a temporary directory");
+  const std::filesystem::path dir = pattern;
+  const std::string jobPath = (dir / "job.json").string();
   const std::string text = R"({
     "name": "gapped_origin",
     "modelSeeds": [1],
@@ -81,9 +87,9 @@ static int runModelOriginTest() {
     "residueNumbering": {"A": [105, 106, 114]}
   })";
   writeText(jobPath, text);
-  Args args({"/tmp/opencode/bioemu2_parity_out", "--job=" + jobPath, "--bioemu2"});
+  Args args({(dir / "out").string(), "--job=" + jobPath, "--bioemu2"});
   Bioemu2Export exp = exportBioemu2(args);
-  std::remove(jobPath.c_str());
+  std::filesystem::remove_all(dir);
 
   // Extract residue_index from exported entries
   std::vector<int> resIdx;
