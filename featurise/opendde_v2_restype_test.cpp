@@ -1,4 +1,4 @@
-// c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/opendde_v2_restype_test.cpp -ldl -lz -o /tmp/opencode/opendde_v2_restype_test
+// c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/opendde_v2_restype_test.cpp -ldl -lz -o /tmp/opendde_v2_restype_test
 // Regression: opendde_v2 must keep typedQueryRow and ccdLigandRestype enabled
 // (matching Stock OpenDDE 2.0.0, opendde v1, and colabfold-jax), rather than gating them off
 // via !D.unknownMasked in af3_export.h.
@@ -9,6 +9,8 @@
 #include <fstream>
 #include <iostream>
 #include <unistd.h>
+#include <string>
+#include <vector>
 using namespace lf;
 
 const Entries::E& field(const Entries& entries, const std::string& name) {
@@ -23,9 +25,11 @@ template<class T> std::vector<T> values(const Entries& entries, const std::strin
 }
 
 int main(int argc, char** argv) {
-  char path[] = "/tmp/opencode/opendde-v2-restype-XXXXXX";
-  int fd = mkstemp(path); assert(fd >= 0); close(fd);
-  std::ofstream(path) << R"({
+  const char* tmp = getenv("TMPDIR");
+  std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/opendde-v2-restype-XXXXXX";
+  std::vector<char> path(pattern.begin(), pattern.end()); path.push_back(0);
+  int fd = mkstemp(path.data()); assert(fd >= 0); close(fd);
+  std::ofstream(path.data()) << R"({
     "name": "probe_pca_gdp_msa",
     "dialect": "alphafold3",
     "version": 2,
@@ -51,15 +55,15 @@ int main(int argc, char** argv) {
   else if (const char* env = std::getenv("LOCALFOLD_TEST_CCD")) ccd = env;
   else if (const char* env = std::getenv("LOCALFOLD_CCD")) ccd = env;
 
-  std::vector<std::string> args_v1{"unused", "--job=" + std::string(path), "--no-weights", "--family=opendde"};
-  std::vector<std::string> args_v2{"unused", "--job=" + std::string(path), "--no-weights", "--family=opendde_v2"};
+  std::vector<std::string> args_v1{"unused", "--job=" + std::string(path.data()), "--no-weights", "--family=opendde"};
+  std::vector<std::string> args_v2{"unused", "--job=" + std::string(path.data()), "--no-weights", "--family=opendde_v2"};
   if (!ccd.empty()) {
     args_v1.push_back("--ccd=" + ccd);
     args_v2.push_back("--ccd=" + ccd);
   }
   auto out_v1 = exportAf3(Args(args_v1));
   auto out_v2 = exportAf3(Args(args_v2));
-  unlink(path);
+  unlink(path.data());
 
   const int r_v1 = out_v1.tokens;
   const int r_v2 = out_v2.tokens;
