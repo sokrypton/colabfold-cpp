@@ -217,6 +217,12 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   for (auto& [c, r, n] : F.atomKeys) {
     const int outR = outputResidue(c, r);
     auto lookup = [&](const std::string& ch) -> const std::array<double, 3>* {
+      // an mmCIF's label_seq_id IS the position: it comes first unless the job renumbers this residue, or a file
+      // whose auth_seq_id is offset from it (a deposited structure) reads its neighbours' atoms in silence
+      if (cif && outR == r) {
+        auto lit = whereLabel.find(keyOf(ch, r, n));
+        if (lit != whereLabel.end()) return &lit->second;
+      }
       auto it = where.find(keyOf(ch, outR, n));
       if (it != where.end()) return &it->second;
       if (cif) {
