@@ -1160,7 +1160,7 @@ inline Af3Export exportAf3(const Args& args) {
                  : alignment.hasUnpaired ? alignment.unpaired : "", false);
       P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
     }
-    applyRf3Msa(batch, seqs, kinds, P, U);
+    applyRf3Msa(batch, seqs, kinds, P, U, rf3ModificationKeys(o.modifications, seqs.size()));
   }
   if (D.chaiMsaFeatures) {
     bool applied = false;

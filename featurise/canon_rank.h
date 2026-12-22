@@ -451,7 +451,9 @@ inline std::vector<int> assignAtomCIPRanks(const RMolecule& m) {
   return ranks;
 }
 
-inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
+// (flagPossible, when given: each atom RDKit's legacy perception would mark _ChiralityPossible - a legal tetrahedral
+// centre whose neighbours' CIP ranks all differ; FindMolChiralCenters(includeUnassigned=True) - possibleStereoCentres)
+inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<char>* flagPossible = nullptr) {
   auto& atoms = m.atoms;
   auto& bonds = m.bonds;
   auto& atomBonds = m.atomBonds;
@@ -662,6 +664,11 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
     }
   }
 
+  if (flagPossible) {
+    getRanks();
+    flagPossible->assign(na, 0);
+    for (int i = 0; i < na; ++i) { Potential p = potentialCentre(i, &ranks); (*flagPossible)[i] = p.legal && !p.dupes; }
+  }
   std::map<int, bool> ringCandidate;
   auto candidateForRing = [&](int i) {
     auto it = ringCandidate.find(i);
@@ -743,6 +750,16 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
   }
   for (int i = 0; i < na; ++i)
     if (atoms[i].tag != CHI_UNSPECIFIED && !cip[i] && (!possible[i] || !hasRingProp[i])) atoms[i].tag = CHI_UNSPECIFIED;
+}
+
+// possibleStereoCentres: each heavy atom of `g` (its hydrogens as counts) that RDKit's legacy stereo perception calls
+// a possible tetrahedral centre - legal, its neighbours' CIP ranks all distinct (rdkit-view.js possibleStereoCentres).
+// rf3's stereocentres of a CCD component written with no pdbx_stereo_config (featurise.h unstatedStereoCentres)
+inline std::vector<char> possibleStereoCentres(const Graph& g) {
+  RMolecule m = rdkitMolecule(g);
+  std::vector<char> out;
+  legacyStereoPerception(g, m, &out);
+  return out;
 }
 
 // rdkitView: Chem.AddHs(Chem.MolFromSmiles(smiles)), as rdkit-view.js builds it

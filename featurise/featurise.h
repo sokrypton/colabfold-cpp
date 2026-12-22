@@ -19,6 +19,7 @@
 #include "jsmath.h"
 #include "job.h"
 #include "ccd.h"
+#include "rf3_link_chemistry.h"
 #include "msa.h"
 #include "tables.h"
 
@@ -377,8 +378,62 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
 // take_first_chiral_subordering false): every stereocentre with 3 or 4 explicit heavy neighbours, those sorted, each
 // side (i, j, k) of them and each pair in it, all keys sorted; [from, from + count) one component of a ligand chain
 // (featurise.js chiralKeysOf)
+// 🔴 rf3's STEREOCENTRES OF A COMPONENT WRITTEN WITH NO pdbx_stereo_config (a userCCD entry): atomworks builds it in
+// RDKit and perceives them - every atom RDKit's legacy perception calls a possible tetrahedral centre (legal, its
+// neighbours' CIP ranks all distinct), its hydrogens as written or, for a heavy-atom-only entry, RDKit's implicit ones
+// (af3-any-model chiral_features._cif_centres). Stock RF3: a custom amino acid ZAA in a chain keeps its CA's three
+// rows, a heavy-atom-only XG1 its C2's. Per atom of `atoms` (by name), [from, from + count) (featurise.js twin).
+inline std::vector<char> unstatedStereoCentres(const CompGraph& graph, const std::vector<CompAtom>& atoms, int from, int count) {
+  std::vector<char> out(atoms.size(), 0);
+  auto isH = [](const std::string& e) { const std::string u = upper(e); return u == "H" || u == "D"; };
+  bool heavyOnly = true;
+  for (auto& e : graph.elements) if (isH(e)) heavyOnly = false;
+  chem::Graph g;
+  std::vector<int> heavyOf(graph.names.size(), -1);
+  for (size_t k = 0; k < graph.names.size(); ++k) {
+    if (isH(graph.elements[k])) continue;
+    heavyOf[k] = (int)g.atoms.size();
+    chem::Atom a;
+    a.symbol = upper(graph.elements[k]); a.element = elementNumber(a.symbol);
+    a.charge = k < graph.charges.size() ? graph.charges[k] : 0;
+    a.hasHydrogens = true; a.hydrogens = 0;
+    g.atoms.push_back(a);
+  }
+  std::vector<int> valence(g.atoms.size(), 0);
+  for (auto& [x, y, order] : graph.bonds) {
+    const auto fx = std::find(graph.names.begin(), graph.names.end(), x), fy = std::find(graph.names.begin(), graph.names.end(), y);
+    if (fx == graph.names.end() || fy == graph.names.end()) continue;
+    const int hx = heavyOf[fx - graph.names.begin()], hy = heavyOf[fy - graph.names.begin()];
+    const int o = order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;
+    if (hx >= 0 && hy >= 0) {
+      chem::Bond b{}; b.from = hx; b.to = hy; b.order = o;
+      g.bonds.push_back(b);
+      valence[hx] += o; valence[hy] += o;
+    } else if (hx >= 0) ++g.atoms[hx].hydrogens;
+    else if (hy >= 0) ++g.atoms[hy].hydrogens;
+  }
+  if (heavyOnly) {   // (RDKit's implicit hydrogens: the first allowed valence the bonds and the charge reach)
+    static const std::map<std::string, std::vector<int>> VALENCES = {{"B", {3}}, {"C", {4}}, {"N", {3}}, {"O", {2}},
+        {"P", {3, 5}}, {"S", {2, 4, 6}}, {"SE", {2, 4, 6}}, {"F", {1}}, {"CL", {1}}, {"BR", {1}}, {"I", {1}}};
+    for (size_t i = 0; i < g.atoms.size(); ++i) {
+      const auto it = VALENCES.find(g.atoms[i].symbol);
+      if (it == VALENCES.end()) continue;
+      const int shift = g.atoms[i].symbol == "B" ? -g.atoms[i].charge : g.atoms[i].charge;
+      for (int v : it->second) if (v + shift >= valence[i]) { g.atoms[i].hydrogens = v + shift - valence[i]; break; }
+    }
+  }
+  g.writtenNeighbours.assign(g.atoms.size(), {});
+  for (size_t k = 0; k < g.bonds.size(); ++k) { g.writtenNeighbours[g.bonds[k].from].push_back((int)k); g.writtenNeighbours[g.bonds[k].to].push_back((int)k); }
+  const std::vector<char> possible = chem::canon::possibleStereoCentres(g);
+  for (int i = from; i < from + count; ++i) {
+    const auto f = std::find(graph.names.begin(), graph.names.end(), atoms[i].name);
+    if (f != graph.names.end() && heavyOf[f - graph.names.begin()] >= 0) out[i] = possible[heavyOf[f - graph.names.begin()]];
+  }
+  return out;
+}
+
 inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>& atoms, const std::vector<CompBond>& bonds,
-                                                    int from = 0, int count = -1) {
+                                                    int from = 0, int count = -1, const std::vector<char>* stereo = nullptr) {
   if (count < 0) count = (int)atoms.size();
   std::map<int, std::vector<int>> nb;
   for (auto& bd : bonds) {
@@ -387,7 +442,7 @@ inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>&
   }
   std::vector<std::array<int, 4>> keys;
   for (int c = from; c < from + count; ++c) {
-    if (!atoms[c].stereo) continue;
+    if (!(stereo ? (*stereo)[c] != 0 : atoms[c].stereo)) continue;
     std::vector<int> bonded = nb[c];
     std::sort(bonded.begin(), bonded.end());
     if (bonded.size() != 3 && bonded.size() != 4) continue;
@@ -1001,130 +1056,145 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       const int from = tokenOf(first, "C"), to = tokenOf(first + 1, "N");
       if (from >= 0 && to >= 0) declared.push_back({from, to, 1, true});
     }
-  // rf3's charge on an atom a declared bond forms on (featurise.js declaredBondCharge)
+  // rf3's charges at a declared bond: atomworks 3.0.4's link chemistry (rf3_link_chemistry.h; featurise.js
+  // declaredBondCharge, twin for twin)
   if (o.declaredBondCharge && !o.bonds.empty()) {
-    std::vector<std::pair<BondEnd, int>> counted;
-    for (auto& bond : o.bonds)
-      for (const BondEnd* e : {&bond.from, &bond.to}) {
-        if (!e->hasAtom || e->atom.empty()) continue;
-        bool found = false;
-        for (auto& [k, n] : counted) if (k.asym == e->asym && k.residue == e->residue && k.atom == e->atom) { ++n; found = true; }
-        if (!found) counted.push_back({*e, 1});
-      }
-    std::map<std::string, CompGraph> standardGraphs;
-    // (an atom of a bond end's residue, by name: its dense slot and its component's graph - also a neighbour's)
-    auto locate = [&](const BondEnd& end, int& flat, const CompGraph*& graph) {
-      flat = -1; graph = nullptr;
-      do {
-      if (end.asym >= chainCount) {
-        int li = end.asym - chainCount;
-        if (li >= (int)ligands.size()) break;
-        const Component& ligand = ligands[li];
-        auto parts = partsOf(ligand);
-        const CompPart* part = parts.size() == 1 ? &parts[0] : (end.residue - 1 >= 0 && end.residue - 1 < (int)parts.size() ? &parts[end.residue - 1] : nullptr);
-        if (!part) break;
-        for (int k = 0; k < part->count; ++k)
-          if (ligand.atoms[part->from + k].name == end.atom) { flat = (ligandStart[li] + part->from + k) * DENSE; break; }
-        // (the component's graph as the job gave it: the leaving atoms this bond removes are still in it - featurise.js)
-        const Component& whole = li < (int)o.ligands.size() ? o.ligands[li] : ligand;
-        graph = whole.residues.empty() ? &whole.graph : &whole.residues[end.residue - 1 >= 0 && end.residue - 1 < (int)whole.residues.size() ? end.residue - 1 : 0].graph;
-      } else {
-        const int global = globalResidue(end);
-        const ModifiedSpan* span = nullptr;
-        for (auto& sp : b.modifiedSpans) if (sp.residue == global) { span = &sp; break; }
-        if (span) {
-          if (span->oneToken) break;
-          for (size_t k = 0; k < span->atoms.size(); ++k) if (span->atoms[k].name == end.atom) { flat = (span->from + (int)k) * DENSE; break; }
-          graph = &residues[global].modification.graph;
-        } else {
-          int token = -1;
-          for (int t = 0; t < tokens; ++t) if (b.residueOfToken[t] == global) { token = t; break; }
-          if (token < 0 || global < 0 || global >= (int)residues.size()) break;
-          std::string code = standardCode(residues[global].kind, residues[global].code);
-          if (code.empty()) break;
-          if (!standardGraphs.count(code)) standardGraphs[code] = parseCcdComponent(standardComponentTexts().at(code)).graph;
-          for (int k = 0; k < DENSE && flat < 0; ++k) {
-            const int f2 = token * DENSE + k;
-            if (b.refMask[f2] == 0) continue;
-            std::string name;
-            for (int c = 0; c < 4; ++c) { int v = b.refAtomNameChars[f2 * 4 + c]; if (v >= 0 && v < 64) name += (char)(v + 32); }
-            while (!name.empty() && name.back() == ' ') name.pop_back();
-            while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-            if (name == end.atom) flat = f2;
-          }
-          graph = &standardGraphs[code];
-        }
-      }
-      } while (false);
+    auto label = [](int asym) {
+      std::string text;
+      for (int at = asym; at >= 0; at = (int)std::floor(at / 26.0) - 1) text = std::string(1, (char)(65 + at % 26)) + text;
+      return text;
     };
-    for (auto& [end, n] : counted) {
-      int flat = -1; const CompGraph* graph = nullptr;
-      locate(end, flat, graph);
-      if (flat < 0 || !graph) continue;
-      int atom = -1;
-      for (size_t k = 0; k < graph->names.size(); ++k) if (graph->names[k] == end.atom) { atom = (int)k; break; }
-      if (atom < 0) continue;   // (any element: the rule counts bonds and hydrogens, not a valence table - featurise.js)
-      std::vector<std::vector<std::pair<int, std::string>>> nb(graph->names.size());
-      for (auto& [x, y, order] : graph->bonds) {
-        int a = -1, c = -1;
-        for (size_t k = 0; k < graph->names.size(); ++k) { if (a < 0 && graph->names[k] == x) a = (int)k; if (c < 0 && graph->names[k] == y) c = (int)k; }
-        if (a < 0 || c < 0) continue;
-        nb[a].push_back({c, order}); nb[c].push_back({a, order});
+    struct Described {
+      int asym, number; std::string code; const CompGraph* graph; std::string kind; int length;
+      std::vector<std::pair<std::string, std::vector<int>>> slots;   // (atom name, its live dense slots)
+    };
+    auto addSlot = [](Described& d, const std::string& name, int flat) {
+      for (auto& [n, v] : d.slots) if (n == name) { v.push_back(flat); return; }
+      d.slots.push_back({name, {flat}});
+    };
+    std::map<std::string, CompGraph> standardGraphs;
+    auto describe = [&](int asym, int number, Described& d) -> bool {
+      d.asym = asym; d.number = number; d.length = 0; d.graph = nullptr;
+      if (asym >= chainCount) {
+        const int k = asym - chainCount;
+        if (k >= (int)ligands.size()) return false;
+        const Component& ligand = ligands[k];
+        auto parts = partsOf(ligand);
+        if (parts.size() != 1 && (number < 1 || number > (int)parts.size())) return false;
+        const CompPart& part = parts.size() == 1 ? parts[0] : parts[number - 1];
+        // (the component's graph as the job gave it: the leaving atoms a bond removes are still in it)
+        const Component& whole = k < (int)o.ligands.size() ? o.ligands[k] : ligand;
+        const CompGraph* graph = whole.residues.empty() ? &whole.graph
+            : (number - 1 >= 0 && number - 1 < (int)whole.residues.size() ? &whole.residues[number - 1].graph
+               : whole.residues.size() == 1 ? &whole.residues[0].graph : nullptr);
+        if (!graph || graph->names.empty()) return false;
+        d.code = part.code.empty() ? ligand.code : part.code; d.graph = graph; d.kind = "ligand";
+        for (int at = 0; at < part.count; ++at) addSlot(d, ligand.atoms[part.from + at].name, (ligandStart[k] + part.from + at) * DENSE);
+        return true;
       }
-      // (the leaving groups the bond removes: one a unit of bond order, in the CCD's atom order - featurise.js)
-      std::vector<std::set<int>> groups;
-      for (auto& [first, _] : nb[atom]) {
-        if (!graph->leaving[first]) continue;
-        bool seen = false;
-        for (auto& g : groups) if (g.count(first)) seen = true;
-        if (seen) continue;
-        std::set<int> group; std::vector<int> todo{first};
-        while (!todo.empty()) {
-          int m = todo.back(); todo.pop_back();
-          if (group.count(m)) continue;
-          group.insert(m);
-          for (auto& [next, _] : nb[m]) if (graph->leaving[next] && next != atom) todo.push_back(next);
+      if (number < 1 || number > (int)chains[asym].size()) return false;
+      BondEnd e; e.asym = asym; e.residue = number;
+      const int global = globalResidue(e);
+      d.kind = residues[global].kind; d.length = (int)chains[asym].size();
+      const ModifiedSpan* span = nullptr;
+      for (auto& sp : b.modifiedSpans) if (sp.residue == global) { span = &sp; break; }
+      if (span) {
+        if (span->oneToken || residues[global].modification.graph.names.empty()) return false;
+        d.code = residues[global].modification.code; d.graph = &residues[global].modification.graph;
+        for (size_t at = 0; at < span->atoms.size(); ++at) addSlot(d, span->atoms[at].name, (span->from + (int)at) * DENSE);
+        return true;
+      }
+      const std::string standard = standardCode(residues[global].kind, residues[global].code);
+      if (standard.empty() || !standardComponentTexts().count(standard)) return false;
+      if (!standardGraphs.count(standard)) standardGraphs[standard] = parseCcdComponent(standardComponentTexts().at(standard)).graph;
+      d.code = standard; d.graph = &standardGraphs[standard];
+      for (int token = 0; token < tokens; ++token) {
+        if (b.residueOfToken[token] != global) continue;
+        for (int slot = 0; slot < DENSE; ++slot) {
+          const int flat = token * DENSE + slot;
+          if (b.refMask[flat] == 0) continue;
+          std::string name;
+          for (int c = 0; c < 4; ++c) { int v = b.refAtomNameChars[flat * 4 + c]; if (v >= 0 && v < 64) name += (char)(v + 32); }
+          while (!name.empty() && name.back() == ' ') name.pop_back();
+          while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+          addSlot(d, name, flat);
         }
-        groups.push_back(group);
       }
-      std::stable_sort(groups.begin(), groups.end(), [](const std::set<int>& a, const std::set<int>& b) { return *a.begin() < *b.begin(); });
-      std::set<int> gone;
-      for (int g = 0; g < (int)groups.size() && g < n; ++g) gone.insert(groups[g].begin(), groups[g].end());
-      // (as atomworks' link chemistry does it, io/utils/link_chemistry.py: each new bond is paid for by a leaving group
-      // removed at it, else by a hydrogen it displaces, and only an atom with neither is neutralised from -1 - featurise.js)
-      int need = n;
-      for (auto& [m, order] : nb[atom])
-        if (gone.count(m)) need -= order == "SING" ? 1 : order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;
-      if (need > 0) {
-        int hydrogens = 0;
-        for (auto& [m, _] : nb[atom]) if (graph->elements[m] == "H" && !gone.count(m)) ++hydrogens;
-        need -= std::min(need, hydrogens);
+      return true;
+    };
+    std::vector<LinkResidue> linkResidues;
+    std::vector<Described> described;
+    std::vector<std::pair<std::pair<int, int>, int>> index;   // ((asym, number), residue or -1), insertion order
+    auto residueOf = [&](int asym, int number) {
+      for (auto& [key, r] : index) if (key.first == asym && key.second == number) return r;
+      Described d;
+      if (!describe(asym, number, d)) { index.push_back({{asym, number}, -1}); return -1; }
+      const CompGraph& graph = *d.graph;
+      LinkResidue lr;
+      lr.code = d.code; lr.names = graph.names; lr.leaving = graph.leaving; lr.finite = d.kind == "ligand";
+      for (auto& e : graph.elements) lr.elements.push_back(upper(e));
+      lr.charges = graph.charges.size() == graph.names.size() ? graph.charges : std::vector<int>(graph.names.size(), 0);
+      for (size_t k = 0; k < graph.bonds.size(); ++k) {
+        const auto& [x, y, order] = graph.bonds[k];
+        const auto fx = std::find(graph.names.begin(), graph.names.end(), x), fy = std::find(graph.names.begin(), graph.names.end(), y);
+        if (fx == graph.names.end() || fy == graph.names.end()) continue;
+        const int value = order == "SING" ? 1 : order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;
+        lr.bonds.push_back({(int)(fx - graph.names.begin()), (int)(fy - graph.names.begin()), value,
+                            k < graph.aromatic.size() && graph.aromatic[k]});
       }
-      if (need > 0 && b.refCharge[flat] == -1.0f) b.refCharge[flat] = 0.0f;
-      // (and a leaving group heavier than the new bond - a C=O's O leaving for one single bond: its order comes back on
-      // a single-bonded O/S/N neighbour of the atom's own, which gives up a hydrogen or its -1 - link_chemistry.py
-      // _restore_leaving_bond_orders_or_raise; 9sql's bonded cacodylate keeps O2 and it reads 0, not -1)
-      std::set<int> raised;
-      for (int deficit = -need; deficit > 0; --deficit) {
-        int pick = -1; bool pickH = true; int pickFlat = -1;
-        for (auto& [m, order] : nb[atom]) {
-          if (gone.count(m) || raised.count(m) || order != "SING") continue;
-          const std::string& el = graph->elements[m];
-          if (el != "O" && el != "S" && el != "N") continue;
-          bool onlyHere = true, hasH = false;
-          for (auto& [k, _] : nb[m]) { if (graph->elements[k] == "H") hasH = true; else if (k != atom) onlyHere = false; }
-          if (!onlyHere) continue;
-          int mf = -1; const CompGraph* mg = nullptr;
-          BondEnd other = end; other.atom = graph->names[m]; other.hasAtom = true;
-          locate(other, mf, mg);
-          if (mf < 0) continue;
-          if (!hasH && b.refCharge[mf] != -1.0f) continue;
-          if (pick < 0 || (pickH && !hasH)) { pick = m; pickH = hasH; pickFlat = mf; }   // (min over has_h: a charged one first)
+      const int r = (int)linkResidues.size();
+      linkResidues.push_back(std::move(lr));
+      described.push_back(std::move(d));
+      index.push_back({{asym, number}, r});
+      return r;
+    };
+    auto atomOf = [&](int r, const std::string& name) {
+      const auto& names = linkResidues[r].names;
+      const auto f = std::find(names.begin(), names.end(), name);
+      return f == names.end() ? -1 : (int)(f - names.begin());
+    };
+    std::vector<LinkBond> links;
+    for (auto& bond : o.bonds) {
+      const BondEnd &from = bond.from, &to = bond.to;
+      if (!from.hasAtom || from.atom.empty() || !to.hasAtom || to.atom.empty()) continue;
+      if (from.asym == to.asym && from.residue == to.residue) continue;   // (within one residue: no link)
+      const int ra = residueOf(from.asym, from.residue), rb = residueOf(to.asym, to.residue);
+      if (ra < 0 || rb < 0) continue;   // (not in the batch, or a ligand with no CCD graph)
+      const int xa = atomOf(ra, from.atom), xb = atomOf(rb, to.atom);
+      if (xa < 0 || xb < 0)
+        throw std::runtime_error("rosettafold3: a declared bond names " + label(from.asym) + "/" + std::to_string(from.residue) + "/"
+                                 + from.atom + " - " + label(to.asym) + "/" + std::to_string(to.residue) + "/" + to.atom
+                                 + ", an atom its component does not have");
+      // (the job's bondedAtomOrders: "?" inferred, "arom" refused - atomworks' bonds.py, colabfold-jax _declared_bond_charge)
+      if (bond.linkOrder < 0)
+        throw std::runtime_error("rosettafold3: bond order 'arom' on " + label(from.asym) + "/" + std::to_string(from.residue) + "/"
+                                 + from.atom + " - " + label(to.asym) + "/" + std::to_string(to.residue) + "/" + to.atom
+                                 + " is not one atomworks takes (sing, doub, trip, quad, or ? / . to infer it)");
+      const int order = bond.linkOrder == 0 ? inferLinkOrder(linkResidues[ra], from.atom, linkResidues[rb], to.atom) : bond.linkOrder;
+      links.push_back({ra, xa, rb, xb, order});
+    }
+    if (!links.empty()) {
+      // (the polymer links of every linked polymer residue: the leaving groups they take - H2, OXT - are in the product)
+      const auto snapshot = index;
+      for (auto& [key, r] : snapshot) {
+        if (r < 0) continue;
+        const int asym = described[r].asym, number = described[r].number, length = described[r].length;
+        const std::string kind = described[r].kind;
+        if (kind == "ligand") continue;
+        const bool nucleic = kind == "dna" || kind == "rna";
+        const std::string first = nucleic ? "P" : "N", last = nucleic ? "O3'" : "C";
+        const std::tuple<int, std::string, std::string> sides[2] = {{number - 1, first, last}, {number + 1, last, first}};
+        for (auto& [other, mine, theirs] : sides) {
+          if (other < 1 || other > length) continue;
+          const int q = residueOf(asym, other);
+          if (q < 0) continue;
+          const int x = atomOf(r, mine), y = atomOf(q, theirs);
+          if (x >= 0 && y >= 0) links.push_back({r, x, q, y, 1});
         }
-        if (pick < 0) break;
-        raised.insert(pick);
-        if (!pickH) b.refCharge[pickFlat] = 0.0f;
       }
+      for (auto& [r, name, charge] : linkProductCharges(linkResidues, links))
+        for (auto& [n, flats] : described[r].slots)
+          if (n == name) for (int flat : flats) b.refCharge[flat] = (float)charge;
     }
   }
   // boltz2's one-token modified residue: one self-bond, its last bond's order (featurise.js selfBonds)
@@ -1798,7 +1868,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           if (st != chiralKeyTable().end()) for (auto& key : st->second) emit({key[0], key[1], key[2], key[3]}, where);
           continue;
         }
-        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds))
+        const std::vector<char> unstated = whole.graph.stereoStated ? std::vector<char>()
+            : unstatedStereoCentres(whole.graph, whole.atoms, 0, (int)whole.atoms.size());
+        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, 0, -1, whole.graph.stereoStated ? nullptr : &unstated))
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
         continue;
       }
@@ -1820,7 +1892,11 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       for (size_t p = 0; p < wholeParts.size() && p < placedParts.size(); ++p) {
         std::map<std::string, int> where;
         for (int i = placedParts[p].from; i < placedParts[p].from + placedParts[p].count; ++i) where[ligand.atoms[i].name] = (ligandStart[k] + i) * DENSE;
-        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, wholeParts[p].from, wholeParts[p].count))
+        const CompGraph& graph = whole.residues.empty() ? whole.graph : wholeParts[p].graph;
+        const std::vector<char> unstated = graph.stereoStated ? std::vector<char>()
+            : unstatedStereoCentres(graph, whole.atoms, wholeParts[p].from, wholeParts[p].count);
+        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, wholeParts[p].from, wholeParts[p].count,
+                                      graph.stereoStated ? nullptr : &unstated))
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
       }
     }

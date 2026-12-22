@@ -40,11 +40,15 @@ struct CompAtom {
 struct CompBond { int from, to, order; };
 // a bond the job declares (bondedAtomPairs), by chain (asym, from 0), residue (from 1) and atom name
 struct BondEnd { int asym; int residue; bool hasAtom; std::string atom; };
-struct DeclaredBond { BondEnd from, to; };
+struct DeclaredBond { BondEnd from, to; int linkOrder = 1; };   // (the job's bondedAtomOrders - rf3's link chemistry)
 // the whole CCD bond graph, hydrogens included (rf3's declaredBondCharge; ccd-component.js graph)
 struct CompGraph {
   std::vector<std::string> names, elements; std::vector<bool> leaving;
+  std::vector<int> charges;                        // each atom's formal charge, int(float(c)), else 0 (rf3's link chemistry)
   std::vector<std::array<std::string, 3>> bonds;   // atom_id_1, atom_id_2, value_order (upper-cased)
+  std::vector<bool> aromatic;                      // each bond's pdbx_aromatic_flag
+  bool stereoStated = true;                        // the atom loop has a pdbx_stereo_config column (featurise.h
+                                                   // unstatedStereoCentres when it has not)
 };
 struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; };
 struct Component {
@@ -297,14 +301,23 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   if (!named.empty() && named != "?" && named != ".") c.parent = upper(named.substr(0, named.find(',')));
   const std::string type = cifValue(text, "_chem_comp.type");
   if (!type.empty() && type != "?" && type != ".") c.type = upper(type);
+  c.graph.stereoStated = col("pdbx_stereo_config") >= 0;
   for (auto& row : atomLoop.rows) {
     c.graph.names.push_back(atOr(row, "atom_id", "")); c.graph.elements.push_back(atOr(row, "type_symbol", ""));
     c.graph.leaving.push_back(upper(atOr(row, "pdbx_leaving_atom_flag", "N")) == "Y");
+    // (atomworks' parse_ccd_cif, unknown_charge_policy "zero": Python's int(float(c)), and 0 where that fails)
+    const std::string q = atOr(row, "charge", "0");
+    char* end = nullptr;
+    const bool numeric = !q.empty() && q.find_first_not_of("+-0123456789.eE") == std::string::npos;
+    const double v = numeric ? std::strtod(q.c_str(), &end) : NAN;
+    c.graph.charges.push_back(end != nullptr && *end == '\0' && std::isfinite(v) ? (int)std::trunc(v) : 0);
   }
   for (auto& row : bondLoop.rows) {
     int i1 = bcol("atom_id_1"), i2 = bcol("atom_id_2"), io = bcol("value_order");
     c.graph.bonds.push_back({i1 < 0 ? std::string() : row[i1], i2 < 0 ? std::string() : row[i2],
                              upper(io < 0 ? std::string("SING") : row[io])});
+    const int ia = bcol("pdbx_aromatic_flag");
+    c.graph.aromatic.push_back(upper(ia < 0 ? std::string("N") : row[ia]) == "Y");
   }
   std::string letter = cifValue(text, "_chem_comp.one_letter_code");
   if (!letter.empty() && letter != "?" && letter != ".") c.oneLetter = upper(letter);
