@@ -1,7 +1,8 @@
-// CPU-only: c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/esmfold2_parity_test.cpp -ldl -o /tmp/opencode/esmfold2_parity_test
+// CPU-only: c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/esmfold2_parity_test.cpp -ldl -o /tmp/esmfold2_parity_test && /tmp/esmfold2_parity_test
 #include "esmfold2_export.h"
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -9,6 +10,15 @@
 #include <unistd.h>
 #include <vector>
 using namespace lf;
+
+// a temporary file under $TMPDIR (else /tmp), made by mkstemp
+static std::string tempFile(const std::string& stem) {
+  const char* dir = std::getenv("TMPDIR");
+  std::string tmpl = std::string(dir && *dir ? dir : "/tmp") + "/" + stem + "-XXXXXX";
+  std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back(0);
+  int fd = mkstemp(buf.data()); assert(fd >= 0); close(fd);
+  return std::string(buf.data());
+}
 
 static std::vector<int> readInts(const Esmfold2Export& ex, const std::string& name) {
   for (const auto& e : ex.entries.list) {
@@ -91,13 +101,10 @@ int main() {
 
   // 2. Unknown protein residue 'X' via AF3 JSON --job (GWSTXLEK).
   {
-    char path[] = "/tmp/opencode/esmfold2-unk-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    close(fd);
+    const std::string path = tempFile("esmfold2-unk");
     std::ofstream(path) << R"({"name":"unk","dialect":"alphafold3","version":3,"modelSeeds":[1],"sequences":[{"protein":{"id":"A","sequence":"GWSTXLEK"}}]})";
-    const auto out = exportEsmfold2(Args({"unused-output", "--job=" + std::string(path)}));
-    std::remove(path);
+    const auto out = exportEsmfold2(Args({"unused-output", "--job=" + path}));
+    std::remove(path.c_str());
 
     const auto resType = readInts(out, "res_type");
     const auto inputIds = readInts(out, "input_ids");

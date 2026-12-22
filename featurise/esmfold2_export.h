@@ -73,6 +73,16 @@ inline int esmfold2BlobBins(const std::string& dir) {
                            " (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, esmfold2_lm600m, esmfold2_lm300m)");
 }
 
+// The experimental tier (Synthyra/ESMFold2-600 and -300: msa_encoder.enabled false, disable_msa_features true) reads
+// no alignment at all, where the released ESMFold2-Fast reads its profile and ESMFold2 also encodes it. Named by the
+// selected checkpoint; a float32 export (or no --weights) cannot say which it is, and the port refuses there instead
+// (meta/msaFeatures 0 and no MSA encoder against an alignment of more than its query).
+inline std::string esmfold2NoAlignmentCheckpoint(const std::string& weightsDir) {
+  if (weightsDir.empty() || isFloat32Export(weightsDir)) return "";
+  const std::string base = checkpointName(weightsDir);
+  return base == "esmfold2_lm300m" || base == "esmfold2_lm600m" ? base : "";
+}
+
 inline Esmfold2Export exportEsmfold2(const Args& args) {
   Esmfold2Export out;
   std::string sequence = upper(trimWs(args.option("sequence")));
@@ -93,12 +103,6 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     if (job.hasSeed) jobSeed = job.seed;
     for (auto& note : job.notes) out.said.push_back("job: " + note);
     if (job.hasAlignments && args.option("a3m").empty()) {
-      const std::string weightsDir = args.option("weights");
-      if (!weightsDir.empty()) {
-        const std::string base = checkpointName(weightsDir);
-        if (base == "esmfold2_lm300m" || base == "esmfold2_lm600m")
-          throw std::runtime_error(base + " folds from the sequence alone (it reads no alignment)");
-      }
       jobUnpaired = job.unpaired;
       jobPaired = job.paired;
     }
@@ -114,6 +118,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (size_t i = 0; i < request.chainKinds.size(); ++i) kinds += (i ? "," : "") + request.chainKinds[i];
     if (!job.userCcd.empty()) components.addUserCcd(job.userCcd);
   }
+  // an alignment handed to a model that reads none is refused, not dropped: the job's own or --a3m's
+  if (!jobUnpaired.empty() || !args.option("a3m").empty())
+    if (const std::string base = esmfold2NoAlignmentCheckpoint(args.option("weights")); !base.empty())
+      throw std::runtime_error(base + " folds from the sequence alone (it reads no alignment)");
   FeaturiseOptions o;
   if (haveJob) {
     for (auto& l : request.ligands) {
