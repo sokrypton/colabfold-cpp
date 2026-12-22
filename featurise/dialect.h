@@ -162,6 +162,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.unresolvedLeavingAtoms = flag(r, "unresolvedLeavingAtoms");
   f.ligandMsaUnk = flag(r, "ligandMsaUnk");
   f.ligandResidueRestype = flag(r, "ligandResidueRestype");
+  f.mseResidue = code(r, "mseResidue", {{"s:met", 0}, {"s:atomised", 1}, {"null", 2}});
   f.proteinOnlyMsa = flag(r, "proteinOnlyMsa");
   f.zeroDeletions = flag(r, "zeroDeletions");
   f.profileOverAllRows = flag(r, "profileOverAllRows");

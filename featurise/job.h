@@ -191,7 +191,6 @@ inline std::optional<std::string> modificationProblem(const Modification& m, con
   if (code.empty()) return "Choose a modification";
   if (!ccdShaped(code) && std::find(userCodes.begin(), userCodes.end(), code) == userCodes.end())
     return "A CCD code is 1-5 letters or digits, like SEP or PTR, or a defined userCCD component";
-  if (code == "MSE") return "MSE is not supported yet: AF3 treats it as methionine rather than as a modified residue";
   if (!jsIsInteger(m.position) || m.position < 1) return "A position is a whole number, counting from 1";
   if (m.position > (double)sequence.size())
     return "Position " + jsNumber(m.position) + " is past the end of a " + std::to_string(sequence.size()) + "-residue sequence";

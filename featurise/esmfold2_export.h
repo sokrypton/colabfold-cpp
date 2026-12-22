@@ -154,7 +154,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   o.symmetriseBonds = true;
   o.declaredPolymerBonds = 1;        // (esm's compute_token_bonds adds every declared bond, polymer-polymer too)
   o.keepLigandLeavingAtoms = true;   // (featuriseForEsmfold2: an unbonded glycan keeps its O1)
-  o.declaredBondLeavingAtoms = true; // (...and the leaving group at a declared bond goes)
+  o.declaredBondLeavingAtoms = true; // (...and a ligand chain named by a declared bond drops EVERY CCD leaving atom:
+  o.bondedLigandLeavingAll = true;   //  esm prepare_input tokenize_ligand_ccd, has_covalent_bond - CAC keeps AS C1 C2)
   o.modifiedTerminalLast = true;     // (a modified residue's leaving atoms kept only as the chain's last)
   o.atomizedBackboneBonds = 3;       // (esm links an atomised amino acid to its neighbours, not an atomised nucleotide)
   o.esmfold2Conformers = true;      // (every standard residue on biohub's ccd.pkl Computed conformer, raw)

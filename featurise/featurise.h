@@ -69,6 +69,7 @@ struct FeaturiseOptions {
   bool intellifold2Conformers = false;            // intellifold2: on its CCD cache's Computed conformer, uncentred
   bool esmfold2Conformers = false;                // esmfold2: on biohub's ccd.pkl Computed conformer, as-is
   int translateConformers = 0; double conformerSeed = 0;   // 0 none, 1 Protenix U(-1, 1), 2 AF3 N(0, 1) (tables.h)
+  bool bondedLigandLeavingAll = false;            // esmfold2: a CCD ligand named by any declared bond drops every leaving atom
   bool declaredBondLeavingAtoms = false;          // opendde, protenix: the leaving group at each declared bond dropped   // opendde, protenix: each conformer moved by U(-1, 1)
   bool keepLigandLeavingAtoms = false;            // boltz2, intellifold2, chai1: a glycan ligand keeps its O1 (glycanO1Leaving)
   int entityKey = 2;                              // what one entity's chains share: 0 their letters, 1 their kind too, 2 their modifications too, 3 Helico
@@ -81,6 +82,7 @@ struct FeaturiseOptions {
   bool typedQueryRow = false;                     // ...and the MSA's query row has the letter typed there, not the CCD parent's
   bool ccdLigandBackboneBonds = false;            // Protenix/Mol-1/OpenDDE: a CCD non-polymer component (an ACE cap) in a chain keeps its declared links
   bool unresolvedLeavingAtoms = false;            // chai1: a ligand's leaving group at a declared bond a token it does not place
+  int mseResidue = 1;                             // selenomethionine: 0 methionine, 1 atomised, 2 AF3's one token (featurise.js)
   bool ligandResidueRestype = false;              // rosettafold3: a ligand token's restype is its residue name's (featurise.js)
   bool ligandMsaUnk = false;                      // boltz2: a ligand token's MSA query row the protein UNK, not the gap
   bool proteinOnlyMsa = false, zeroDeletions = false, profileOverAllRows = false;   // boltz2 (rf3: the first): featurise.js
@@ -339,6 +341,10 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
       int li = asym - (int)chains.size();
       if (li >= (int)o.ligands.size()) continue;
       const Component& l = o.ligands[li];
+      if (o.bondedLigandLeavingAll) {   // (esm prepare_input tokenize_ligand_ccd: has_covalent_bond -> every CCD leaving atom)
+        for (int k = 0; k < (int)l.atoms.size(); ++k) if (l.atoms[k].leaving) dropOf[li].insert(k);
+        continue;
+      }
       CompPart whole{l.code, 0, (int)l.atoms.size()};
       const CompPart* part = l.residues.empty() ? &whole
         : (residue - 1 >= 0 && residue - 1 < (int)l.residues.size() ? &l.residues[residue - 1] : nullptr);
@@ -400,6 +406,22 @@ inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>&
 }
 
 inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o) {
+  // selenomethionine as each family's own featuriser reads it (featurise.js mseResidue)
+  for (auto& m : o.modifications) {
+    if (m.component.code != "MSE" || o.mseResidue == 1) continue;
+    if (o.mseResidue == 2)
+      throw std::runtime_error("MSE is not supported yet for AlphaFold 3, which folds it as one methionine token with its "
+                               "selenium in SD's place");
+    FeaturiseOptions met = o;
+    met.modifications.clear();
+    for (auto& x : o.modifications) {
+      if (x.component.code != "MSE") { met.modifications.push_back(x); continue; }
+      for (auto& bond : met.bonds)   // (a declared bond to its selenium is to methionine's SD)
+        for (BondEnd* end : {&bond.from, &bond.to})
+          if (end->asym == x.chain && end->residue == x.position && end->atom == "SE") end->atom = "SD";
+    }
+    return featuriseProtein(sequence, met);
+  }
   Batch b;
   {
     size_t s = 0, d;
