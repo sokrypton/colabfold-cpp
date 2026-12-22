@@ -1042,6 +1042,19 @@ inline Af3Export exportAf3(const Args& args) {
   o.nativeNonproteinMsa = D.nativeNonproteinMsa;
   for (auto& k : msaColumnKinds) if (k != "protein") o.msaCoversNucleic = true;
   o.wideTokens = args.has("wide-tokens");
+  // opendde_v2: OpenDDE 2.0.0 tokenises a free UNK, N or DN as one masked design position - UNK's backbone alone, a
+  // nucleotide without its OP3 - which is not written here: refused rather than folded with 1.1.0's atoms
+  if (D.unknownMasked && o.ccdLigandRestype) {
+    const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
+    for (size_t k = 0; k < o.ligands.size(); ++k) {
+      const Component& l = o.ligands[k];
+      if (!l.residues.empty() || l.smiles || (l.code != "UNK" && l.code != "N" && l.code != "DN")) continue;
+      bool bonded = false;
+      for (auto& bond : o.bonds) bonded = bonded || bond.from.asym == polymerCount + (int)k || bond.to.asym == polymerCount + (int)k;
+      if (!bonded) throw std::runtime_error(D.name + " takes no free " + l.code + " ligand yet: OpenDDE 2.0.0 makes it a masked "
+                                            "design position, which is not written");
+    }
+  }
   Batch batch = featuriseProtein(sequence, o);
   // Boltz-2's affinity pass: the first fold's best structure cropped around the binder, before any MSA rows are built
   // (boltz_affinity.h), and no templates (Boltz replaces them with empty ones there)

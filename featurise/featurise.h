@@ -407,20 +407,45 @@ inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>&
 
 inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o) {
   // selenomethionine as each family's own featuriser reads it (featurise.js mseResidue)
-  for (auto& m : o.modifications) {
-    if (m.component.code != "MSE" || o.mseResidue == 1) continue;
-    if (o.mseResidue == 2)
-      throw std::runtime_error("MSE is not supported yet for AlphaFold 3, which folds it as one methionine token with its "
-                               "selenium in SD's place");
+  bool mseModified = false, mseLigand = false;
+  for (auto& m : o.modifications) mseModified = mseModified || m.component.code == "MSE";
+  // (an MSE LIGAND only where stock was read: the Protenix family, whose free standard residue is one token)
+  for (auto& l : o.ligands) mseLigand = mseLigand || (o.ccdLigandRestype && l.code == "MSE" && l.residues.empty() && !l.smiles);
+  if (mseModified && o.mseResidue == 2)
+    throw std::runtime_error("MSE is not supported yet for this model (AlphaFold 3 folds it as one methionine token with its "
+                             "selenium in SD's place)");
+  if (o.mseResidue == 0 && (mseModified || mseLigand)) {
     FeaturiseOptions met = o;
     met.modifications.clear();
+    auto toSd = [&](int asym, int residue) {   // (a declared bond to its selenium is to methionine's SD)
+      for (auto& bond : met.bonds)
+        for (BondEnd* end : {&bond.from, &bond.to})
+          if (end->asym == asym && end->residue == residue && end->atom == "SE") end->atom = "SD";
+    };
+    std::vector<std::string> polymers;   // (the residue becomes MET whatever its letter: colabfold-jax _mse_to_met)
+    {
+      size_t s = 0, d;
+      while ((d = sequence.find(':', s)) != std::string::npos) { if (d > s) polymers.push_back(sequence.substr(s, d - s)); s = d + 1; }
+      if (s < sequence.size()) polymers.push_back(sequence.substr(s));
+    }
     for (auto& x : o.modifications) {
       if (x.component.code != "MSE") { met.modifications.push_back(x); continue; }
-      for (auto& bond : met.bonds)   // (a declared bond to its selenium is to methionine's SD)
-        for (BondEnd* end : {&bond.from, &bond.to})
-          if (end->asym == x.chain && end->residue == x.position && end->atom == "SE") end->atom = "SD";
+      if (x.chain >= 0 && x.chain < (int)polymers.size() && x.position >= 1 && x.position <= (int)polymers[x.chain].size())
+        polymers[x.chain][x.position - 1] = 'M';
+      toSd(x.chain, x.position);
     }
-    return featuriseProtein(sequence, met);
+    // ...and an MSE ligand is a MET ligand, its atoms in MSE's order with the selenium SD, a sulphur (protenix's
+    // mse_to_met renames the atom array's residue and atom): free, it is one MET token (freeResidue)
+    for (size_t k = 0; k < met.ligands.size(); ++k) {
+      Component& l = met.ligands[k];
+      if (!o.ccdLigandRestype || l.code != "MSE" || !l.residues.empty() || l.smiles) continue;
+      l.code = "MET"; l.parent = "";
+      for (auto& a : l.atoms) if (a.name == "SE") { a.name = "SD"; a.element = 16; }
+      toSd((int)(polymers.size() + k), 1);
+    }
+    std::string metSequence;
+    for (size_t k = 0; k < polymers.size(); ++k) metSequence += (k ? ":" : "") + polymers[k];
+    return featuriseProtein(metSequence, met);
   }
   Batch b;
   {
