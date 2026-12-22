@@ -5,16 +5,22 @@
 #include "bioemu2_physicality.h"
 
 namespace lf::input {
+inline std::vector<std::string> chainIdsOf(const Json& body) {
+  // a chain's ids, one or a list; an entry without one is refused rather than read through a null
+  const auto* id = body.get("id");
+  std::vector<std::string> ids;
+  if (id && id->isArray()) for (const auto& v : id->a) ids.push_back(string(&v, "chain ID"));
+  else ids.push_back(string(id, "chain ID"));
+  return ids;
+}
 inline std::vector<std::string> orderedChains(const Json& job) {
   std::vector<std::string> polymers, ligands;
   const auto* seq = job.get("sequences");
   if (!seq || !seq->isArray()) throw std::runtime_error("Prepared job lacks sequences");
   for (const auto& e : seq->a) {
     const auto& [kind, body] = e.o.at(0);
-    const auto* id = body.get("id");
     auto& ids = kind == "ligand" ? ligands : polymers;
-    if (id && id->isArray()) for (const auto& v : id->a) ids.push_back(string(&v, "chain ID"));
-    else ids.push_back(string(id, "chain ID"));
+    for (auto& c : chainIdsOf(body)) ids.push_back(c);
   }
   polymers.insert(polymers.end(), ligands.begin(), ligands.end());
   return polymers;
@@ -92,11 +98,9 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
       if (kind != "protein" && kind != "rna" && kind != "dna") continue;
       const auto* sequence = body.get("sequence");
       if (!sequence || !sequence->isString()) continue;
-      const auto* id = body.get("id");
-      const auto ids = id->isArray() ? id->a : std::vector<Json>{*id};
-      for (const auto& chain : ids) for (size_t i = 1; i < sequence->s.size(); ++i)
-        backbone.insert(edge({chain.s, numbered(job, "residueNumbering", chain.s, i), kind == "protein" ? "C" : "O3'"},
-                             {chain.s, numbered(job, "residueNumbering", chain.s, i+1), kind == "protein" ? "N" : "P"}));
+      for (const auto& chain : chainIdsOf(body)) for (size_t i = 1; i < sequence->s.size(); ++i)
+        backbone.insert(edge({chain, numbered(job, "residueNumbering", chain, i), kind == "protein" ? "C" : "O3'"},
+                             {chain, numbered(job, "residueNumbering", chain, i+1), kind == "protein" ? "N" : "P"}));
     }
     auto& links = predicted.at("struct_conn");
     const size_t n = links.at("id").size();
@@ -296,9 +300,7 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
       if (kind != "ligand") continue;
       const auto* codes = body.get("ccdCodes");
       const size_t count = codes && codes->isArray() ? codes->a.size() : 1;
-      const auto* id = body.get("id");
-      const auto ids = id && id->isArray() ? id->a : std::vector<Json>{*id};
-      for (const auto& c : ids) ligandLengths[c.s] = count;
+      for (const auto& c : chainIdsOf(body)) ligandLengths[c] = count;
     }
   }
   std::map<std::pair<std::string, int>, int> ligandResidueMap;
