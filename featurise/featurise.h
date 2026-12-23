@@ -1067,8 +1067,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     if (type.find("PEPTIDE") != std::string::npos && type != "PEPTIDE-LIKE") return 1;
     return type.find("DNA") != std::string::npos || type.find("RNA") != std::string::npos ? 2 : 0;
   };
-  // (any declared bond, covalent or coordination, between two adjacent residues of one polymer chain that is not their
-  // backbone link: colabfold-jax's _filter_continuous_polymer_bonds refuses it for every job, not only an annotated one)
+  // (a declared bond between two adjacent residues of one polymer chain that is not their backbone link:
+  // colabfold-jax's _filter_continuous_polymer_bonds refuses it - a coordination bond in every job; a covalent one is
+  // refused here only from an annotated structure, a JSON job's being dropped from the features, as it was)
   auto refuseAdjacentPolymerBond = [&](const BondEnd& f, const BondEnd& t, const std::string& where) {
     if (o.declaredPolymerBonds == 2 && !isLigandEnd(f) && !isLigandEnd(t) && f.asym == t.asym &&
         std::abs(modelPosition(f) - modelPosition(t)) == 1 && polymerKind(f) && polymerKind(t) &&
@@ -1102,7 +1103,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       b.declaredBondMatrix[(size_t)from * tokens + to] = 1;
     }
     const bool fl = isLigandEnd(f), tl = isLigandEnd(t);
-    refuseAdjacentPolymerBond(f, t, where);
+    if (o.annotated) refuseAdjacentPolymerBond(f, t, where);
     const bool rf3Topology = o.declaredPolymerBonds == 3 && i < o.topologyCovalentBonds.size() && o.topologyCovalentBonds[i];
     const bool rf3Atomized = rf3Topology && (isAtomizedPolymerEnd(f, true) || isAtomizedPolymerEnd(t, true));
     if (rf3Topology && !fl && !tl && from != to && !rf3Atomized &&
