@@ -51,7 +51,7 @@ struct FeaturiseOptions {
   struct Mod { int chain; int position; Component component; };
   std::vector<Mod> modifications;
   std::vector<DeclaredBond> bonds;
-  std::vector<DeclaredBond> coordinationBonds;     // metalc: only the refusal reads them (featurise.js featuriseProtein)
+  std::vector<DeclaredBond> coordinationBonds;     // metalc: resolved and refused like a bond, read by no feature (featurise.js)
   std::vector<bool> topologyCovalentBonds;         // explicit covalent/disulfide bonds from annotated structure topology
   std::vector<bool> topologySingleBonds;          // canonical backbone exceptions require single order
   bool annotated = false;
@@ -1067,6 +1067,22 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     if (type.find("PEPTIDE") != std::string::npos && type != "PEPTIDE-LIKE") return 1;
     return type.find("DNA") != std::string::npos || type.find("RNA") != std::string::npos ? 2 : 0;
   };
+  // (any declared bond, covalent or coordination, between two adjacent residues of one polymer chain that is not their
+  // backbone link: colabfold-jax's _filter_continuous_polymer_bonds refuses it for every job, not only an annotated one)
+  auto refuseAdjacentPolymerBond = [&](const BondEnd& f, const BondEnd& t, const std::string& where) {
+    if (o.declaredPolymerBonds == 2 && !isLigandEnd(f) && !isLigandEnd(t) && f.asym == t.asym &&
+        std::abs(modelPosition(f) - modelPosition(t)) == 1 && polymerKind(f) && polymerKind(t) &&
+        (polymerKind(f) != polymerKind(t) || !linearPolymerBackbone(f, t)))
+      throw std::runtime_error("Protenix/Mol1/OpenDDE cannot represent an explicit non-backbone bond between adjacent polymer residues (" + where + ")");
+  };
+  // (a coordination bond's endpoints are resolved as a covalent bond's are, and refused in the same words - numbered
+  // after the covalent bonds - though no feature reads one: colabfold-jax refuses a bad metalc endpoint for every model)
+  for (size_t i = 0; i < o.coordinationBonds.size(); ++i) {
+    const std::string where = "bond " + std::to_string(o.bonds.size() + i + 1);
+    tokenOfEndpoint(o.coordinationBonds[i].from, where + " from");
+    tokenOfEndpoint(o.coordinationBonds[i].to, where + " to");
+    refuseAdjacentPolymerBond(o.coordinationBonds[i].from, o.coordinationBonds[i].to, where);
+  }
   for (size_t i = 0; i < o.bonds.size(); ++i) {
     std::string where = "bond " + std::to_string(i + 1);
     const BondEnd &f = o.bonds[i].from, &t = o.bonds[i].to;
@@ -1086,10 +1102,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       b.declaredBondMatrix[(size_t)from * tokens + to] = 1;
     }
     const bool fl = isLigandEnd(f), tl = isLigandEnd(t);
-    if (o.annotated && o.declaredPolymerBonds == 2 && !fl && !tl && f.asym == t.asym &&
-        std::abs(modelPosition(f) - modelPosition(t)) == 1 && polymerKind(f) && polymerKind(t) &&
-        (polymerKind(f) != polymerKind(t) || !linearPolymerBackbone(f, t)))
-      throw std::runtime_error("Protenix/Mol1/OpenDDE cannot represent an explicit non-backbone bond between adjacent polymer residues (" + where + ")");
+    refuseAdjacentPolymerBond(f, t, where);
     const bool rf3Topology = o.declaredPolymerBonds == 3 && i < o.topologyCovalentBonds.size() && o.topologyCovalentBonds[i];
     const bool rf3Atomized = rf3Topology && (isAtomizedPolymerEnd(f, true) || isAtomizedPolymerEnd(t, true));
     if (rf3Topology && !fl && !tl && from != to && !rf3Atomized &&

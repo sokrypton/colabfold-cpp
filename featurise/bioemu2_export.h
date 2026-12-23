@@ -257,20 +257,7 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   return flat;
 }
 
-inline std::string jsonQuote(const std::string& s) {      // JSON.stringify of a string
-  std::string o = "\"";
-  for (unsigned char c : s) {
-    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
-    else if (c == '\n') o += "\\n";
-    else if (c == '\r') o += "\\r";
-    else if (c == '\t') o += "\\t";
-    else if (c == '\b') o += "\\b";
-    else if (c == '\f') o += "\\f";
-    else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-    else o += (char)c;
-  }
-  return o + "\"";
-}
+using bioemu2::jsonQuote;
 
 inline std::string fixed3(double v) { char b[64]; snprintf(b, sizeof b, "%.3f", v); return b; }
 inline std::string bxPadStart(const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; }

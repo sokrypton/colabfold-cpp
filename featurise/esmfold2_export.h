@@ -155,6 +155,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   if (haveJob) o.bonds = declaredBonds;
+  if (haveJob) o.coordinationBonds = request.coordinationBonds;   // (resolved, refused like a bond, read by no feature)
   // featuriseForEsmfold2: AF3's featuriser with no terminal atoms, symmetric bonds and an atomised residue bonded in
   o.terminalAtoms = 1;
   o.symmetriseBonds = true;
