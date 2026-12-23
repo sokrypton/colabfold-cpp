@@ -312,6 +312,23 @@ class Af3BondPolicyTest(unittest.TestCase):
                     self.assertEqual([got[source.index(c + 1)] for c in range(len(want))], want, name)
                     self.assertEqual(len(set(source[:tokens])), len(want))
 
+    def test_rf3_alignment_follows_the_chain_not_its_asym(self):
+        # Renaming chains reorders asym_id but must not move an alignment to
+        # another chain: the MSA is placed by each token's own chain.
+        def job(first, second):
+            def chain(ids, sequence, depth):
+                rows = '>q\n%s\n' % sequence + ''.join(
+                    '>h%d\n%s\n' % (k, sequence[:k] + ('G' if sequence[k] != 'G' else 'A') + sequence[k + 1:])
+                    for k in range(depth))
+                return {'protein': dict(id=ids, sequence=sequence, unpairedMsa=rows, pairedMsa='', templates=[])}
+            return dict(name='msa', dialect='alphafold3', version=4, modelSeeds=[7],
+                        sequences=[chain(first, 'MKTAYIAKQRQISFV', 5), chain(second, 'GSHMLEDPV', 8)])
+        ordered, swapped = self.export(job('A', 'B'), 'rosettafold3'), self.export(job('B', 'A'), 'rosettafold3')
+        self.assertNotEqual(integers(ordered, 'batch.features.asymId'), integers(swapped, 'batch.features.asymId'))
+        for name in ('batch.msa', 'batch.msaPacked', 'batch.profile', 'batch.deletionMean', 'batch.msaMask'):
+            if name in ordered:
+                self.assertEqual(ordered[name], swapped[name], name)
+
     def test_rf3_sequence_input_units_are_named_A_B(self):
         # A --sequence input names its chains A, B, ... as AtomWorks' chain id
         # generator does, so its units rank in chain order.
