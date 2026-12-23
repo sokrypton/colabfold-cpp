@@ -67,6 +67,12 @@ int main() {
   assert(!ok && n == 5 && err == "--samples=N takes 1 <= N <= 64\n");
   err = stderrOf([&] { ok = samplesFlag("0", n, 64); });
   assert(!ok && n == 5 && err == "--samples requires a positive integer\n");
+  s = 5;
+  assert(seedFlag("2147483647", s, 2147483647) && s == 2147483647);
+  err = stderrOf([&] { ok = seedFlag("2147483648", s, 2147483647); });
+  assert(!ok && s == 2147483647 && err == "--seed takes at most 2147483647\n");
+  err = stderrOf([&] { ok = seedFlag("-1", s, 2147483647); });
+  assert(!ok && err == "--seed requires an unsigned integer\n");
   std::printf("run_flags: ok\n");
   return 0;
 }

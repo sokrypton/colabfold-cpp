@@ -50,6 +50,18 @@ inline bool seedsFlag(const char* arg, std::vector<uint64_t>& seeds) {
   }
 }
 
+// --seed=N with an upper bound of the caller's (rfd4p keeps an int seed): the same strict reading, then the bound
+inline bool seedFlag(const char* arg, uint64_t& seed, uint64_t most) {
+  uint64_t value = 0;
+  if (!seedFlag(arg, value)) return false;
+  if (value > most) {
+    std::fprintf(stderr, "--seed takes at most %llu\n", (unsigned long long)most);
+    return false;
+  }
+  seed = value;
+  return true;
+}
+
 // --samples=N with an upper bound of the caller's (ef2 takes 1 to 64): the same strict reading, then the bound in the
 // sentence ef2 has always given
 inline bool samplesFlag(const char* arg, int& count, int most) {
