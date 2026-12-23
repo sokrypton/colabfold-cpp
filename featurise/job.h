@@ -2,7 +2,9 @@
 // its own words), web/entities.js entitiesProblem / expandEntities / parseBond, web/sequence.js cleanSequence.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <optional>
@@ -132,10 +134,11 @@ struct BondRowEnd { std::string chain; int residue; bool hasAtom; std::string at
 inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::string& value) {
   std::string text = trimWs(value);
   if (text.empty()) return std::nullopt;
-  // (`-` single, `=` double, `#` triple, `~` inferred, `*` aromatic: exactly one - bondRowOrder; web/entities.js parseBond)
-  if (std::count_if(text.begin(), text.end(), [](char c) { return c == '-' || c == '=' || c == '#' || c == '~' || c == '*'; }) != 1)
+  // (`-` single, `=` double, `#` triple, `$` quadruple, `~` inferred, `*` aromatic, `>` coordination: exactly one -
+  // bondRowOrder; web/entities.js parseBond)
+  if (std::count_if(text.begin(), text.end(), [](char c) { return c != 0 && std::strchr("-=#$~*>", c) != nullptr; }) != 1)
     return std::nullopt;
-  const size_t d = text.find_first_of("-=#~*");
+  const size_t d = text.find_first_of("-=#$~*>");
   std::vector<std::string> sides{text.substr(0, d), text.substr(d + 1)};
   static const std::regex end(R"(^\s*([A-Za-z]+)\s*(\d+)\s*(?::\s*([A-Za-z0-9']+)\s*)?$)");
   auto one = [&](const std::string& side) -> std::optional<BondRowEnd> {
@@ -148,11 +151,19 @@ inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::str
   if (!from || !to) return std::nullopt;
   return std::make_pair(*from, *to);
 }
-// a bond row's order: `=` a double, `#` a triple, `~` 0 (the job's "?", inferred), `*` -1 (its "arom"), else single
-// (the job's bondedAtomOrders; only RoseTTAFold3's link chemistry reads it)
+// a bond row's order: `=` a double, `#` a triple, `$` a quadruple, `~` 0 (the job's "?", inferred), `*` -1 (its "arom"),
+// `>` -2 (a coordination bond, its bondedAtomTypes metalc), else single (the job's bondedAtomOrders; only RoseTTAFold3's
+// link chemistry reads it)
 inline int bondRowOrder(const std::string& value) {
   return value.find('=') != std::string::npos ? 2 : value.find('#') != std::string::npos ? 3
-       : value.find('~') != std::string::npos ? 0 : value.find('*') != std::string::npos ? -1 : 1;
+       : value.find('$') != std::string::npos ? 4 : value.find('~') != std::string::npos ? 0
+       : value.find('*') != std::string::npos ? -1 : value.find('>') != std::string::npos ? -2 : 1;
+}
+// AlphaFold 3's bond orders (folding_input.py, lowercased as it reads them) and what each is to this reader
+inline const std::map<std::string, int>& bondOrders() {
+  static const std::map<std::string, int> m = {{"sing", 1}, {"doub", 2}, {"trip", 3}, {"quad", 4}, {"?", 0}, {".", 0},
+                                               {"arom", -1}, {"delo", -1}, {"pi", -1}, {"poly", -1}};
+  return m;
 }
 
 struct CommonModification { const char* code; char parent; };
@@ -351,6 +362,8 @@ struct Expanded {
   std::vector<ChainModification> modifications;
   std::vector<std::pair<int, EntityTemplate>> templates;
   std::vector<DeclaredBond> bonds;
+  // a coordination bond (metalc) is kept apart: colabfold-jax leaves it out of every gather but rf3's (entities.js)
+  std::vector<DeclaredBond> coordinationBonds;
   std::vector<Constraint> constraints;    // the pocket and contact rows, resolved (constraints.h)
   std::string sequence;
 };
@@ -423,7 +436,8 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
       return total - 1;
     };
     auto end = [&](const BondRowEnd& side) { return BondEnd{asymOf(side.chain), side.residue, side.hasAtom, side.atom}; };
-    x.bonds.push_back({end(parsed->first), end(parsed->second), bondRowOrder(e.value)});
+    const int order = bondRowOrder(e.value);
+    (order == -2 ? x.coordinationBonds : x.bonds).push_back({end(parsed->first), end(parsed->second), order});
   }
   auto letterAsym = [](const std::string& letters) {
     int total = 0;
@@ -544,11 +558,13 @@ inline void validateTypedBonds(const Json& job) {
     if (!values->isArray() || values->a.size() != count)
       refuse(std::string(key) + " must match bondedAtomPairs");
     for (const auto& value : values->a) {
+      if (!value.isString()) refuse(std::string(key) + ": a value that is not a string");
+      std::string folded = value.s;
+      for (auto& c : folded) c = (char)std::tolower((unsigned char)c);
       if (std::string(key) == "bondedAtomTypes") {
-        if (!value.isString() || value.s != "covale")
-          refuse("Native folding does not yet encode coordination bonds; expected covale");
-      } else if (!value.isString() || !std::set<std::string>{"?", "sing", "doub", "trip", "arom"}.count(value.s))
-        refuse("Unsupported bondedAtomOrders value");
+        if (value.s != "covale" && value.s != "metalc") refuse("bondedAtomTypes: \"" + value.s + "\" is not covale or metalc");
+      } else if (!bondOrders().count(folded))
+        refuse("bondedAtomOrders: \"" + value.s + "\" is not one of sing, doub, trip, quad, arom, delo, pi, poly, ? or .");
     }
   }
 }
@@ -883,12 +899,17 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       Pair p;
       end(pair.a[0], "from", p.fromAsym, p.fromResidue, p.fromAtom);
       end(pair.a[1], "to", p.toAsym, p.toResidue, p.toAtom);
-      // (its order, bondedAtomOrders: sing 1, doub 2, trip 3, "?" 0 - inferred - and arom -1, which only RoseTTAFold3's
-      // link chemistry reads, as colabfold-jax's _declared_bond_charge does)
-      if (const Json* orders = job.get("bondedAtomOrders"); !Json::absent(orders) && index < orders->a.size()) {
-        const std::string& o = orders->a[index].s;
-        p.order = o == "doub" ? 2 : o == "trip" ? 3 : o == "?" ? 0 : o == "arom" ? -1 : 1;
+      // (its order, bondedAtomOrders: sing 1, doub 2, trip 3, quad 4, "?" or "." 0 - inferred - and arom, delo, pi or
+      // poly -1, which only RoseTTAFold3's link chemistry reads, as colabfold-jax's _declared_bond_charge does; and a
+      // metalc bond, whatever its order, -2 - a coordination bond, Expanded::coordinationBonds)
+      if (const Json* orders = job.get("bondedAtomOrders"); !Json::absent(orders) && index < orders->a.size())
+      {
+        std::string folded = orders->a[index].s;
+        for (auto& c : folded) c = (char)std::tolower((unsigned char)c);
+        p.order = bondOrders().at(folded);
       }
+      if (const Json* types = job.get("bondedAtomTypes"); !Json::absent(types) && index < types->a.size() && types->a[index].s == "metalc")
+        p.order = -2;
       bonds.push_back(p);
     }
   }
@@ -897,7 +918,15 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
   // every bond a bond row: the featuriser applies the family's rule for a polymer-polymer one (web/job-json.js)
   std::vector<Pair> reaching = bonds;
   size_t polymerPolymer = 0;
-  for (auto& b : bonds) if (!ligandAsyms.count(b.fromAsym) && !ligandAsyms.count(b.toAsym)) ++polymerPolymer;
+  size_t coordination = 0;
+  for (auto& b : bonds) {
+    if (b.order == -2) { ++coordination; continue; }
+    if (!ligandAsyms.count(b.fromAsym) && !ligandAsyms.count(b.toAsym)) ++polymerPolymer;
+  }
+  if (coordination > 0)
+    out.notes.push_back(std::to_string(coordination) + " of " + std::to_string(bonds.size())
+                        + " bonded pairs are coordination bonds (metalc): left out of every model's features but RoseTTAFold3's,"
+                        " which refuses them (as colabfold-jax)");
   if (polymerPolymer > 0)
     out.notes.push_back(std::to_string(polymerPolymer) + " of " + std::to_string(bonds.size())
                         + " bonded pairs join two polymer residues: their token-bond features follow the selected model's policy");
@@ -947,7 +976,8 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     Entity c;
     c.type = "bond";
     c.value = side(b.fromAsym, b.fromResidue, b.fromAtom)
-              + (b.order == 2 ? " = " : b.order == 3 ? " # " : b.order == 0 ? " ~ " : b.order == -1 ? " * " : " - ")
+              + (b.order == 2 ? " = " : b.order == 3 ? " # " : b.order == 4 ? " $ " : b.order == 0 ? " ~ "
+                 : b.order == -1 ? " * " : b.order == -2 ? " > " : " - ")
               + side(b.toAsym, b.toResidue, b.toAtom);
     out.entities.push_back(c);
   }

@@ -36,7 +36,12 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   if (topology && topology->kind != Json::Bool) throw std::runtime_error("_bondsAreTopology must be boolean");
   const bool isTopology = topology && topology->b;
   const Json *pairs = job.get("bondedAtomPairs"), *orders = job.get("bondedAtomOrders"), *types = job.get("bondedAtomTypes");
-  const size_t count = Json::absent(pairs) ? 0 : pairs->a.size();
+  // (a metalc pair is not among the expanded bonds - Expanded::coordinationBonds, which ESMFold2 leaves out as
+  // colabfold-jax's restraint pairs do - so the metadata is read over the others, in order)
+  std::vector<size_t> covalent;
+  for (size_t i = 0; !Json::absent(pairs) && i < pairs->a.size(); ++i)
+    if (Json::absent(types) || jsString(&types->a[i]) != "metalc") covalent.push_back(i);
+  const size_t count = covalent.size();
   if (count > request.bonds.size()) throw std::runtime_error("Topology bond metadata exceeds the expanded bond graph");
   // jobFromJson already validates typed-bond metadata.
   auto letter = [&](const BondEnd& e) {
@@ -51,9 +56,10 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   for (size_t i = 0; i < request.bonds.size(); ++i) {
     const auto& bond = request.bonds[i];
     if (i < count) {
-      const std::string kind = Json::absent(types) ? "covale" : jsString(&types->a[i]);
-      if (kind != "covale" && kind != "disulf") throw std::runtime_error("ESMFold2 native export does not support coordination bonds");
-      const bool single = !Json::absent(orders) && jsString(&orders->a[i]) == "sing" && kind == "covale";
+      const std::string kind = Json::absent(types) ? "covale" : jsString(&types->a[covalent[i]]);
+      std::string order = Json::absent(orders) ? std::string() : jsString(&orders->a[covalent[i]]);
+      for (auto& c : order) c = (char)std::tolower((unsigned char)c);
+      const bool single = order == "sing" && kind == "covale";
       const auto &a = bond.from, &b = bond.to;
       if (isTopology && single && a.asym == b.asym && letter(a) && letter(b) && a.hasAtom && b.hasAtom &&
           implicitBackboneLink(request.chainKinds[a.asym], letter(a), letter(b), modified(a), modified(b),

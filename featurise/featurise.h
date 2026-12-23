@@ -51,6 +51,7 @@ struct FeaturiseOptions {
   struct Mod { int chain; int position; Component component; };
   std::vector<Mod> modifications;
   std::vector<DeclaredBond> bonds;
+  std::vector<DeclaredBond> coordinationBonds;     // metalc: only the refusal reads them (featurise.js featuriseProtein)
   std::vector<bool> topologyCovalentBonds;         // explicit covalent/disulfide bonds from annotated structure topology
   std::vector<bool> topologySingleBonds;          // canonical backbone exceptions require single order
   bool annotated = false;
@@ -545,6 +546,11 @@ inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>&
 }
 
 inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o) {
+  // a coordination bond (metalc) is left out of every model's features but RoseTTAFold3's, which keeps it in its
+  // retained bond graph (colabfold-jax _declared_polymer_bonds 'ligand'): not built yet, so refused (featurise.js)
+  if (!o.coordinationBonds.empty() && o.declaredPolymerBonds == 3)
+    throw std::runtime_error("a coordination bond (bondedAtomTypes metalc) is one this model keeps in its bond graph, which is not"
+                             " built yet - declare it covale, or leave it out");
   // selenomethionine as each family's own featuriser reads it (featurise.js mseResidue)
   bool mseModified = false, mseLigand = false;
   for (auto& m : o.modifications) mseModified = mseModified || m.component.code == "MSE";

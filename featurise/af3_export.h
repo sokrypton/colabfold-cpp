@@ -657,13 +657,16 @@ inline Af3Export exportAf3(const Args& args) {
           const size_t count = Json::absent(pairs) ? 0 : pairs->a.size();
           const Json* orders = first->get("bondedAtomOrders");
           const Json* types = first->get("bondedAtomTypes");
-          // jobFromJson already validates typed-bond metadata.
-          topologyCovalentBonds.assign(count, false);
-          topologySingleBonds.assign(count, false);
+          // jobFromJson already validates typed-bond metadata - and keeps a metalc pair out of the expanded bonds
+          // (Expanded::coordinationBonds), so these run over the covalent ones, in order
+          topologyCovalentBonds.clear();
+          topologySingleBonds.clear();
           for (size_t i = 0; i < count; ++i) {
-            topologyCovalentBonds[i] = Json::absent(types) || (types->a[i].isString() &&
-                (types->a[i].s == "covale" || types->a[i].s == "disulf"));
-            topologySingleBonds[i] = Json::absent(orders) || (orders->a[i].isString() && orders->a[i].s == "sing");
+            if (!Json::absent(types) && types->a[i].s == "metalc") continue;
+            std::string order = Json::absent(orders) ? std::string("sing") : orders->a[i].s;
+            for (auto& c : order) c = (char)std::tolower((unsigned char)c);
+            topologyCovalentBonds.push_back(true);
+            topologySingleBonds.push_back(order == "sing");
           }
         }
       }
@@ -882,6 +885,7 @@ inline Af3Export exportAf3(const Args& args) {
     for (size_t i = 0; i < request.chainKinds.size(); ++i) k += (i ? "," : "") + request.chainKinds[i];
     kinds = k;
     o.bonds = request.bonds;
+    o.coordinationBonds = request.coordinationBonds;
   }
   for (auto& code : splitNonEmpty(args.option("ligands"), ',')) o.ligands.push_back(components.get(code));
   if (!args.option("smiles").empty()) {

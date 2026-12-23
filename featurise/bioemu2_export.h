@@ -553,6 +553,9 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     }
     pdb += "TER\n";
   }
+  // (every declared bond, a coordination bond's too: the model never read one, the structure states it)
+  auto declared = job.bonds;
+  declared.insert(declared.end(), job.coordination.begin(), job.coordination.end());
   // ...and a LINK record for each declared bond (a crosslink's two among them), first (export_input.mjs): the native
   // port copies every line that is not an atom record, so the fold's PDB carries them
   {
@@ -561,7 +564,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
       letterOf[chainOrder[c]] = chainOrder[c].size() == 1 ? chainOrder[c] : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
     auto letter = [&](const std::string& id) { auto it = letterOf.find(id); return it == letterOf.end() ? id : it->second; };
     std::vector<std::pair<LinkEnd, LinkEnd>> bonds;
-    for (auto& [a, b] : job.bonds)
+    for (auto& [a, b] : declared)
       bonds.push_back({LinkEnd{letter(a.chain), outputResidue(a.chain, a.residue), a.atom}, LinkEnd{letter(b.chain), outputResidue(b.chain, b.residue), b.atom}});
     std::vector<std::string> records;
     for (size_t at = 0; at < pdb.size();) {
@@ -582,7 +585,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   for (size_t i = 0; i < tokenResIds.size(); ++i) conf += (i ? "," : "") + std::to_string(tokenResIds[i]);
   conf += "],\"atoms\":[" + atomMetadata + "],\"bonds\":[";
   bool firstBond = true;
-  for (auto& [a, b] : job.bonds) {
+  for (auto& [a, b] : declared) {
     auto ai = atomOrder.find({a.chain, a.residue, a.atom}), bi = atomOrder.find({b.chain, b.residue, b.atom});
     if (ai == atomOrder.end() || bi == atomOrder.end()) throw std::runtime_error("Output bond references a missing atom");
     conf += std::string(firstBond ? "" : ",") + "[" + std::to_string(ai->second) + "," + std::to_string(bi->second) + "]";

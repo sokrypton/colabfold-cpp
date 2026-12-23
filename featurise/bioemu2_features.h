@@ -232,7 +232,9 @@ struct Chain {
   std::string unpairedMsa, pairedMsa;
 };
 struct AtomRef { std::string chain; int residue; std::string atom; };
-struct Job { std::vector<Chain> chains; std::vector<std::pair<AtomRef, AtomRef>> bonds; };
+// (`coordination`: the job's metalc bonds, kept apart - colabfold-jax's bioemu2_features reads covalent_bond_pairs,
+// which leaves them out, and only the physicality report and the output read every declared bond)
+struct Job { std::vector<Chain> chains; std::vector<std::pair<AtomRef, AtomRef>> bonds, coordination; };
 struct ContactToken { std::string chain; int residue; bool hasAtom; std::string atom; };
 struct Contact { ContactToken a, b; double distance; };
 
@@ -383,7 +385,7 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       if (isTopology && single && a.chain == b.chain && letter(c, a.residue) && letter(c, b.residue) &&
           implicitBackboneLink(c->kind, letter(c, a.residue), letter(c, b.residue), modified(c, a.residue),
                                modified(c, b.residue), a.residue, a.atom, b.residue, b.atom)) continue;
-      job.bonds.push_back({a, b});
+      (!Json::absent(types) && types->a.at(i).s == "metalc" ? job.coordination : job.bonds).push_back({a, b});
     }
   crosslinkChains(json.get("crosslinks"), job);
   return job;
