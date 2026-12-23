@@ -841,8 +841,15 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     if (e.ids.empty()) polymerChains += (int)e.copies;
   }
   int ligandAt = polymerChains;
+  std::vector<std::pair<std::string, int>> residuesOfId;   // (a ligand chain's components: one for a SMILES, one a code)
   for (auto& e : out.entities) {
     if (e.type != "ligand" && e.type != "smiles") continue;
+    const int residues = e.type == "smiles" ? 1 : 1 + (int)std::count(e.value.begin(), e.value.end(), ',');
+    for (auto& id : e.ids) {
+      bool set = false;
+      for (auto& [k, v] : residuesOfId) if (k == id) { v = residues; set = true; }
+      if (!set) residuesOfId.push_back({id, residues});
+    }
     for (auto& id : e.ids) setAsym(id, ligandAt++);
     if (e.ids.empty()) ligandAt += (int)e.copies;
   }
@@ -865,6 +872,12 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
         }
         const Json& r = side.a[1];
         if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1) refuse(where + " " + which + ": residue " + jsString(&r) + " is not a position");
+        // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond"; read as
+        // its only component, ["B", 2, "C"] on an ACT bonded the ACT - web/job-json.js)
+        for (auto& [k, residues] : residuesOfId)
+          if (k == chain && r.n > residues)
+            refuse(where + " " + which + ": Invalid residue ID(s) in bond - ligand " + chain + " has " + std::to_string(residues)
+                   + " residue" + (residues == 1 ? "" : "s") + ", not " + jsString(&r));
         asym = found; residue = (int)r.n; atom = jsString(&side.a[2]);
       };
       Pair p;
