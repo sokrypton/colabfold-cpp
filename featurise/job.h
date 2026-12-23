@@ -134,6 +134,11 @@ struct BondRowEnd { std::string chain; int residue; bool hasAtom; std::string at
 inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::string& value) {
   std::string text = trimWs(value);
   if (text.empty()) return std::nullopt;
+  // (a coordination bond keeps its order too, written straight after the `>` - `>=`, `>~`; `>` alone single - which
+  // only the job JSON carries, as web/entities.js parseBond)
+  if (const size_t arrow = text.find('>'); arrow != std::string::npos && arrow + 1 < text.size() &&
+      std::strchr("-=#$~*", text[arrow + 1]) != nullptr)
+    text.erase(arrow + 1, 1);
   // (`-` single, `=` double, `#` triple, `$` quadruple, `~` inferred, `*` aromatic, `>` coordination: exactly one -
   // bondRowOrder; web/entities.js parseBond)
   if (std::count_if(text.begin(), text.end(), [](char c) { return c != 0 && std::strchr("-=#$~*>", c) != nullptr; }) != 1)
@@ -155,6 +160,7 @@ inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::str
 // `>` -2 (a coordination bond, its bondedAtomTypes metalc), else single (the job's bondedAtomOrders; only RoseTTAFold3's
 // link chemistry reads it)
 inline int bondRowOrder(const std::string& value) {
+  if (value.find('>') != std::string::npos) return -2;   // (first: `>=` is a coordination bond whose order is double)
   return value.find('=') != std::string::npos ? 2 : value.find('#') != std::string::npos ? 3
        : value.find('$') != std::string::npos ? 4 : value.find('~') != std::string::npos ? 0
        : value.find('*') != std::string::npos ? -1 : value.find('>') != std::string::npos ? -2 : 1;
@@ -869,7 +875,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     for (auto& id : e.ids) setAsym(id, ligandAt++);
     if (e.ids.empty()) ligandAt += (int)e.copies;
   }
-  struct Pair { int fromAsym, fromResidue; std::string fromAtom; int toAsym, toResidue; std::string toAtom; int order = 1; };
+  struct Pair { int fromAsym, fromResidue; std::string fromAtom; int toAsym, toResidue; std::string toAtom; int order = 1, metalcOrder = 1; };
   std::vector<Pair> bonds;
   if (const Json* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs) && pairs->isArray()) {
     for (size_t index = 0; index < pairs->a.size(); ++index) {
@@ -909,7 +915,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
         p.order = bondOrders().at(folded);
       }
       if (const Json* types = job.get("bondedAtomTypes"); !Json::absent(types) && index < types->a.size() && types->a[index].s == "metalc")
-        p.order = -2;
+        { p.metalcOrder = p.order; p.order = -2; }
       bonds.push_back(p);
     }
   }
@@ -975,9 +981,12 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     };
     Entity c;
     c.type = "bond";
+    auto mark = [](int order) {
+      return order == 2 ? "=" : order == 3 ? "#" : order == 4 ? "$" : order == 0 ? "~" : order == -1 ? "*" : "";
+    };
+    // (a coordination bond `>` then its own order unless single: web/entities.js bondSeparator)
     c.value = side(b.fromAsym, b.fromResidue, b.fromAtom)
-              + (b.order == 2 ? " = " : b.order == 3 ? " # " : b.order == 4 ? " $ " : b.order == 0 ? " ~ "
-                 : b.order == -1 ? " * " : b.order == -2 ? " > " : " - ")
+              + " " + (b.order == -2 ? std::string(">") + mark(b.metalcOrder) : *mark(b.order) ? mark(b.order) : "-") + " "
               + side(b.toAsym, b.toResidue, b.toAtom);
     out.entities.push_back(c);
   }
