@@ -150,6 +150,8 @@ inline int dumpTablesMain() {
     for (size_t i = 0; i < count; ++i) {
       printf(i ? ", " : ""); str(rows[i].element); printf(": {\"defaultValence\": %d, \"masks\": [", rows[i].defaultValence);
       for (int c = 0; c < 9; ++c) printf(c ? ", %d" : "%d", rows[i].masks[c]);
+      printf("], \"accepts\": [");
+      for (int c = 0; c < 9; ++c) printf(c ? ", %d" : "%d", rows[i].accepts[c]);
       printf("]}");
     }
   }

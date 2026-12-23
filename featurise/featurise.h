@@ -374,20 +374,17 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
   return out;
 }
 
-// a component's chiral plane-pair keys, as its own atom indices - RoseTTAFold3's featuriser (atomworks chirals.py,
-// take_first_chiral_subordering false): every stereocentre with 3 or 4 explicit heavy neighbours, those sorted, each
-// side (i, j, k) of them and each pair in it, all keys sorted; [from, from + count) one component of a ligand chain
-// (featurise.js chiralKeysOf)
-// 🔴 rf3's STEREOCENTRES OF A COMPONENT WRITTEN WITH NO pdbx_stereo_config (a userCCD entry): atomworks builds it in
-// RDKit and perceives them - every atom RDKit's legacy perception calls a possible tetrahedral centre (legal, its
-// neighbours' CIP ranks all distinct), its hydrogens as written or, for a heavy-atom-only entry, RDKit's implicit ones
-// (af3-any-model chiral_features._cif_centres). Stock RF3: a custom amino acid ZAA in a chain keeps its CA's three
-// rows, a heavy-atom-only XG1 its C2's. Per atom of `atoms` (by name), [from, from + count) (featurise.js twin).
-inline std::vector<char> unstatedStereoCentres(const CompGraph& graph, const std::vector<CompAtom>& atoms, int from, int count) {
+// a CCD component's stereocentres, as rf3's featuriser finds them (atomworks 3.0.4 get_chiral_centers on the
+// component's RDKit molecule; colabfold-jax chiral_features._cif_centres): RDKit's legacy perception on the molecule its
+// conformer hands - the ideal coordinates, else the model ones - with every centre given a CIP code; a component with no
+// hydrogens, or with no usable conformer (none, or flat), takes every possible centre (implicit hydrogens). A component
+// RDKit will not sanitise has none. Built-in and userCCD components alike, checked against stock RF3. Per atom of
+// `atoms` (by name), [from, from + count) (featurise.js twin).
+inline std::vector<char> componentStereoCentres(const CompGraph& graph, const std::vector<CompAtom>& atoms, int from, int count) {
   std::vector<char> out(atoms.size(), 0);
   auto isH = [](const std::string& e) { const std::string u = upper(e); return u == "H" || u == "D"; };
-  bool heavyOnly = true;
-  for (auto& e : graph.elements) if (isH(e)) heavyOnly = false;
+  bool heavyOnly = true;   // (as _cif_centres asks it)
+  for (auto& e : graph.elements) if (upper(e) == "H") heavyOnly = false;
   chem::Graph g;
   std::vector<int> heavyOf(graph.names.size(), -1);
   for (size_t k = 0; k < graph.names.size(); ++k) {
@@ -424,14 +421,101 @@ inline std::vector<char> unstatedStereoCentres(const CompGraph& graph, const std
   }
   g.writtenNeighbours.assign(g.atoms.size(), {});
   for (size_t k = 0; k < g.bonds.size(); ++k) { g.writtenNeighbours[g.bonds[k].from].push_back((int)k); g.writtenNeighbours[g.bonds[k].to].push_back((int)k); }
-  const std::vector<char> possible = chem::canon::possibleStereoCentres(g);
+  std::map<std::string, int> index;
+  for (size_t k = 0; k < graph.names.size(); ++k) index.emplace(graph.names[k], (int)k);
+  std::vector<std::vector<int>> neighbours(graph.names.size());
+  for (auto& [x, y, order] : graph.bonds) {
+    const auto fx = index.find(x), fy = index.find(y);
+    if (fx == index.end() || fy == index.end()) continue;
+    neighbours[fx->second].push_back(fy->second); neighbours[fy->second].push_back(fx->second);
+  }
+  // (a component RDKit will not sanitise - an atom's bond-order sum past what its element and charge take - is one
+  // _cif_centres gives no centre at all; a bond from a non-metal to a metal does not count against it, RDKit's
+  // cleanupOrganometallics making it dative)
+  static const std::set<std::string> NON_METALS = {"H", "D", "HE", "B", "C", "N", "O", "F", "NE", "SI", "P", "S", "CL", "AR",
+                                                   "AS", "SE", "BR", "KR", "TE", "I", "XE", "AT", "RN"};
+  std::vector<char> metal(graph.names.size());
+  for (size_t k = 0; k < graph.names.size(); ++k) metal[k] = !NON_METALS.count(upper(graph.elements[k]));
+  std::vector<int> sums(graph.names.size(), 0), toMetal(graph.names.size(), 0);
+  for (auto& [x, y, order] : graph.bonds) {
+    const auto fx = index.find(x), fy = index.find(y);
+    if (fx == index.end() || fy == index.end()) continue;
+    const int o = order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;
+    sums[fx->second] += o; sums[fy->second] += o;
+    if (metal[fy->second]) toMetal[fx->second] += o;
+    if (metal[fx->second]) toMetal[fy->second] += o;
+  }
+  {
+    size_t rowCount = 0;
+    const RdkitValenceRow* rows = rdkitValenceRows(rowCount);
+    auto accepted = [](const RdkitValenceRow& row, int charge, int sum) { return sum > 12 || ((row.accepts[charge + 4] >> sum) & 1); };
+    for (size_t k = 0; k < graph.names.size(); ++k) {
+      const std::string e = upper(graph.elements[k]);
+      const RdkitValenceRow* row = nullptr;
+      for (size_t r = 0; r < rowCount; ++r) if (e == rows[r].element) row = &rows[r];
+      const int charge = k < graph.charges.size() ? graph.charges[k] : 0;
+      if (row == nullptr || charge < -4 || charge > 4) continue;
+      if (!accepted(*row, charge, sums[k]) && (metal[k] || !accepted(*row, charge, sums[k] - toMetal[k]))) return out;
+    }
+  }
+  // (the hand its conformer gives each atom - RDKit's assignChiralTypesFrom3D: an atom with 3+ explicit neighbours
+  // and 4 in all (3 for S, Se, P, As) is tagged by the signed volume of its first three neighbours in bond order,
+  // |V| > 0.1, CCW when positive; with no usable conformer - none, or a flat one, every z the same - atomworks embeds
+  // its own and every possible centre has a hand: featurise.js componentStereoCentres)
+  bool flat = !graph.hasConformer;
+  if (!flat) {
+    flat = true;
+    for (auto& p : graph.conformer) if (p[2] != graph.conformer[0][2]) flat = false;
+  }
+  std::vector<int> handed(g.atoms.size(), chem::canon::CHI_UNSPECIFIED);
+  std::vector<std::vector<int>> orders(g.atoms.size());
+  if (!flat) for (size_t k = 0; k < graph.names.size(); ++k) {
+    const int h = heavyOf[k];
+    if (h < 0) continue;
+    const std::vector<int>& n = neighbours[k];
+    const int total = (int)n.size() + (heavyOnly ? g.atoms[h].hydrogens : 0);
+    const std::string e = upper(graph.elements[k]);
+    const bool special = e == "S" || e == "SE" || e == "P" || e == "AS";
+    if (n.size() < 3 || total > 4 || (!special && total != 4)) continue;
+    const auto& p0 = graph.conformer[k];
+    double v[3][3];
+    for (int j = 0; j < 3; ++j) for (int a = 0; a < 3; ++a) v[j][a] = graph.conformer[n[j]][a] - p0[a];
+    const double volume = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1])
+        - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0]) + v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
+    if (std::fabs(volume) <= 0.1) continue;
+    for (int m : n) orders[h].push_back(heavyOf[m] < 0 ? -1 : heavyOf[m]);
+    handed[h] = volume > 0 ? chem::canon::CHI_CCW : chem::canon::CHI_CW;
+  }
+  std::vector<char> centres = chem::canon::conformerStereoCentres(g, handed, orders, heavyOnly || flat);
+  // (atomworks' _is_false_positive_tetrahedral: an aromatic atom bonded to a metal - a ferrocene's ring carbons. Its
+  // near-planar test reads atomworks' own embedded conformer, not the dictionary's, and is not taken here: featurise.js)
+  std::vector<char> aromaticAtom(graph.names.size(), 0);
+  for (size_t b = 0; b < graph.bonds.size(); ++b) {
+    if (b >= graph.aromatic.size() || !graph.aromatic[b]) continue;
+    const auto fx = index.find(graph.bonds[b][0]), fy = index.find(graph.bonds[b][1]);
+    if (fx != index.end()) aromaticAtom[fx->second] = 1;
+    if (fy != index.end()) aromaticAtom[fy->second] = 1;
+  }
+  for (size_t k = 0; k < graph.names.size(); ++k) {
+    const int h = heavyOf[k];
+    if (h < 0 || !centres[h]) continue;
+    std::vector<int> heavy;
+    for (int m : neighbours[k]) if (heavyOf[m] >= 0) heavy.push_back(m);
+    bool toMetalAtom = false;
+    for (int m : heavy) if (metal[m]) toMetalAtom = true;
+    if (aromaticAtom[k] && toMetalAtom) centres[h] = 0;
+  }
   for (int i = from; i < from + count; ++i) {
     const auto f = std::find(graph.names.begin(), graph.names.end(), atoms[i].name);
-    if (f != graph.names.end() && heavyOf[f - graph.names.begin()] >= 0) out[i] = possible[heavyOf[f - graph.names.begin()]];
+    if (f != graph.names.end() && heavyOf[f - graph.names.begin()] >= 0) out[i] = centres[heavyOf[f - graph.names.begin()]];
   }
   return out;
 }
 
+// a component's chiral plane-pair keys, as its own atom indices - RoseTTAFold3's featuriser (atomworks chirals.py,
+// take_first_chiral_subordering false): every stereocentre with 3 or 4 explicit heavy neighbours, those sorted, each
+// side (i, j, k) of them and each pair in it, all keys sorted; [from, from + count) one component of a ligand chain
+// (featurise.js chiralKeysOf)
 inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>& atoms, const std::vector<CompBond>& bonds,
                                                     int from = 0, int count = -1, const std::vector<char>* stereo = nullptr) {
   if (count < 0) count = (int)atoms.size();
@@ -1868,9 +1952,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           if (st != chiralKeyTable().end()) for (auto& key : st->second) emit({key[0], key[1], key[2], key[3]}, where);
           continue;
         }
-        const std::vector<char> unstated = whole.graph.stereoStated ? std::vector<char>()
-            : unstatedStereoCentres(whole.graph, whole.atoms, 0, (int)whole.atoms.size());
-        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, 0, -1, whole.graph.stereoStated ? nullptr : &unstated))
+        const std::vector<char> centres = !whole.graph.fromCcd ? std::vector<char>()
+            : componentStereoCentres(whole.graph, whole.atoms, 0, (int)whole.atoms.size());
+        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, 0, -1, !whole.graph.fromCcd ? nullptr : &centres))
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
         continue;
       }
@@ -1893,10 +1977,10 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         std::map<std::string, int> where;
         for (int i = placedParts[p].from; i < placedParts[p].from + placedParts[p].count; ++i) where[ligand.atoms[i].name] = (ligandStart[k] + i) * DENSE;
         const CompGraph& graph = whole.residues.empty() ? whole.graph : wholeParts[p].graph;
-        const std::vector<char> unstated = graph.stereoStated ? std::vector<char>()
-            : unstatedStereoCentres(graph, whole.atoms, wholeParts[p].from, wholeParts[p].count);
+        const std::vector<char> centres = !graph.fromCcd ? std::vector<char>()
+            : componentStereoCentres(graph, whole.atoms, wholeParts[p].from, wholeParts[p].count);
         for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, wholeParts[p].from, wholeParts[p].count,
-                                      graph.stereoStated ? nullptr : &unstated))
+                                      !graph.fromCcd ? nullptr : &centres))
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
       }
     }

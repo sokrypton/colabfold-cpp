@@ -453,7 +453,9 @@ inline std::vector<int> assignAtomCIPRanks(const RMolecule& m) {
 
 // (flagPossible, when given: each atom RDKit's legacy perception would mark _ChiralityPossible - a legal tetrahedral
 // centre whose neighbours' CIP ranks all differ; FindMolChiralCenters(includeUnassigned=True) - possibleStereoCentres)
-inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<char>* flagPossible = nullptr) {
+// (cipOut, when given: each atom's CIP code, 0 where none - conformerStereoCentres)
+inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<char>* flagPossible = nullptr,
+                                   std::vector<char>* cipOut = nullptr) {
   auto& atoms = m.atoms;
   auto& bonds = m.bonds;
   auto& atomBonds = m.atomBonds;
@@ -569,7 +571,16 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
     int unassigned = 0;
     for (int i = 0; i < na; ++i) {
       int tag = atoms[i].tag;
-      if (tag == CHI_UNSPECIFIED || cip[i]) continue;
+      if (tag == CHI_UNSPECIFIED) {
+        // (flagPossibleStereoCenters: an untagged atom is marked _ChiralityPossible on the ranks of this round)
+        if (flagPossible && !cip[i]) {
+          getRanks();
+          Potential q = potentialCentre(i, &ranks);
+          if (q.legal && !q.dupes) (*flagPossible)[i] = 1;
+        }
+        continue;
+      }
+      if (cip[i]) continue;
       getRanks();
       Potential p = potentialCentre(i, &ranks);
       if (p.legal) ++unassigned;
@@ -666,8 +677,7 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
 
   if (flagPossible) {
     getRanks();
-    flagPossible->assign(na, 0);
-    for (int i = 0; i < na; ++i) { Potential p = potentialCentre(i, &ranks); (*flagPossible)[i] = p.legal && !p.dupes; }
+    for (int i = 0; i < na; ++i) { Potential p = potentialCentre(i, &ranks); if (p.legal && !p.dupes) (*flagPossible)[i] = 1; }
   }
   std::map<int, bool> ringCandidate;
   auto candidateForRing = [&](int i) {
@@ -748,17 +758,45 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
     }
     atomsSeen[i] = 1;
   }
-  for (int i = 0; i < na; ++i)
+  for (int i = 0; i < na; ++i) {
     if (atoms[i].tag != CHI_UNSPECIFIED && !cip[i] && (!possible[i] || !hasRingProp[i])) atoms[i].tag = CHI_UNSPECIFIED;
+    if (flagPossible && possible[i] && hasRingProp[i]) (*flagPossible)[i] = 1;   // (a ring-stereo atom is possible too)
+  }
+  if (cipOut) { cipOut->assign(na, 0); for (int i = 0; i < na; ++i) (*cipOut)[i] = cip[i]; }
 }
 
 // possibleStereoCentres: each heavy atom of `g` (its hydrogens as counts) that RDKit's legacy stereo perception calls
 // a possible tetrahedral centre - legal, its neighbours' CIP ranks all distinct (rdkit-view.js possibleStereoCentres).
-// rf3's stereocentres of a CCD component written with no pdbx_stereo_config (featurise.h unstatedStereoCentres)
+// (a component with no hydrogens or no usable conformer: featurise.h componentStereoCentres)
 inline std::vector<char> possibleStereoCentres(const Graph& g) {
   RMolecule m = rdkitMolecule(g);
-  std::vector<char> out;
+  std::vector<char> out(m.atoms.size(), 0);
   legacyStereoPerception(g, m, &out);
+  return out;
+}
+
+// conformerStereoCentres: a CCD component's stereocentres as colabfold-jax's _cif_centres finds them (FindMolChiralCenters,
+// legacy, after AssignStereochemistryFrom3D): `handed[i]` - the chiral tag its conformer gives atom i (CHI_CW, CHI_CCW,
+// or CHI_UNSPECIFIED for none) relative to `orders[i]`, its neighbours in the component's bond order (heavy-atom
+// indices, -1 for a hydrogen). Every atom given a CIP code, and with `includeUnassigned` every atom marked
+// _ChiralityPossible (rdkit-view.js conformerStereoCentres)
+inline std::vector<char> conformerStereoCentres(const Graph& g, const std::vector<int>& handed,
+                                                const std::vector<std::vector<int>>& orders, bool includeUnassigned) {
+  RMolecule m = rdkitMolecule(g);
+  for (size_t i = 0; i < handed.size() && i < m.atoms.size(); ++i) {
+    if (handed[i] == CHI_UNSPECIFIED) continue;
+    std::vector<int> ref;
+    for (int b : m.atomBonds[i]) ref.push_back(m.other(b, (int)i));
+    for (int k = 0; k < m.atoms[i].hs; ++k) ref.push_back(-1);
+    if (ref.size() != orders[i].size()) continue;
+    int tag = handed[i];
+    if (countSwaps(ref, orders[i]) % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
+    m.atoms[i].tag = tag;
+  }
+  std::vector<char> flag(m.atoms.size(), 0), cip;
+  legacyStereoPerception(g, m, includeUnassigned ? &flag : nullptr, &cip);
+  std::vector<char> out(m.atoms.size(), 0);
+  for (size_t i = 0; i < out.size(); ++i) out[i] = cip[i] || (includeUnassigned && flag[i]);
   return out;
 }
 

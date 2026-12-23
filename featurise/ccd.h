@@ -15,6 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <regex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -47,8 +48,9 @@ struct CompGraph {
   std::vector<int> charges;                        // each atom's formal charge, int(float(c)), else 0 (rf3's link chemistry)
   std::vector<std::array<std::string, 3>> bonds;   // atom_id_1, atom_id_2, value_order (upper-cased)
   std::vector<bool> aromatic;                      // each bond's pdbx_aromatic_flag
-  bool stereoStated = true;                        // the atom loop has a pdbx_stereo_config column (featurise.h
-                                                   // unstatedStereoCentres when it has not)
+  bool fromCcd = false;                            // read from a CCD entry (parseCcdComponent), not built
+  bool hasConformer = false;                       // conformer: every atom's ideal coordinates, else its model ones,
+  std::vector<std::array<double, 3>> conformer;    // else none (featurise.h componentStereoCentres; ccd-component.js)
 };
 struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; };
 struct Component {
@@ -301,7 +303,34 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   if (!named.empty() && named != "?" && named != ".") c.parent = upper(named.substr(0, named.find(',')));
   const std::string type = cifValue(text, "_chem_comp.type");
   if (!type.empty() && type != "?" && type != ".") c.type = upper(type);
-  c.graph.stereoStated = col("pdbx_stereo_config") >= 0;
+  c.graph.fromCcd = true;
+  {   // (each atom's coordinates as Python's float() reads them: colabfold-jax _cif_centres, ccd-component.js conformerOf)
+    auto pythonFloat = [](std::string t, double& out) {
+      const size_t b = t.find_first_not_of(" \t"), e = t.find_last_not_of(" \t");
+      if (b == std::string::npos) return false;
+      t = t.substr(b, e - b + 1);
+      static const std::regex number(R"(^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$)");
+      if (!std::regex_match(t, number)) return false;
+      out = std::strtod(t.c_str(), nullptr);
+      return std::isfinite(out);
+    };
+    for (const char* pattern : {"pdbx_model_Cartn_%_ideal", "model_Cartn_%"}) {
+      std::vector<std::array<double, 3>> xyz;
+      bool ok = true;
+      for (auto& row : atomLoop.rows) {
+        std::array<double, 3> p{};
+        for (int a = 0; a < 3 && ok; ++a) {
+          std::string column(pattern);
+          column.replace(column.find('%'), 1, std::string(1, "xyz"[a]));
+          bool present; const std::string v = at(row, column, present);
+          ok = present && pythonFloat(v, p[a]);
+        }
+        if (!ok) break;
+        xyz.push_back(p);
+      }
+      if (ok) { c.graph.conformer = xyz; c.graph.hasConformer = true; break; }
+    }
+  }
   for (auto& row : atomLoop.rows) {
     c.graph.names.push_back(atOr(row, "atom_id", "")); c.graph.elements.push_back(atOr(row, "type_symbol", ""));
     c.graph.leaving.push_back(upper(atOr(row, "pdbx_leaving_atom_flag", "N")) == "Y");
