@@ -286,6 +286,47 @@ class Af3BondPolicyTest(unittest.TestCase):
                 self.assertEqual(list(integers(result, 'batch.entityId')), [1] * 7 + [2])
                 self.assertEqual(list(integers(result, 'batch.symId')), [2] * 6 + [1, 1])
 
+    def test_rf3_units_are_numbered_by_their_ids_as_text(self):
+        # AtomWorks ranks pn_unit_iid (the chain id with "_1") as text for asym_id,
+        # and within each entity for sym_id - bonded or not. Expected values are
+        # stock rc-foundry 1.0.0 with atomworks 3.0.4 on the same chains.
+        ccd = self.rf3_ligand_job()['userCCD']
+        protein = lambda ids, sequence='GSA': {'protein': dict(id=ids, sequence=sequence, unpairedMsa='',
+                                                                pairedMsa='', templates=[])}
+        cases = [
+            ([protein(['B', 'A'])], [2, 1], [2, 1]),
+            ([protein(['C', 'A', 'B'])], [3, 1, 2], [3, 1, 2]),
+            ([protein(['C', 'A', 'B']), protein('D', 'GSHM')], [3, 1, 2, 4], [3, 1, 2, 1]),
+            ([protein(['AA', 'B', 'A'])], [1, 3, 2], [1, 3, 2]),   # "AA_1" < "A_1" < "B_1"
+            ([protein('A'), {'ligand': dict(id=['M', 'L'], ccdCodes=['LIG'])}], [1, 3, 2], [1, 2, 1]),
+        ]
+        for sequences, asym, sym in cases:
+            with self.subTest(ids=[e[k]['id'] for e in sequences for k in e]):
+                job = dict(name='units', dialect='alphafold3', version=4, modelSeeds=[7],
+                           sequences=sequences, userCCD=ccd)
+                result = self.export(job, 'rosettafold3')
+                source = integers(result, 'batch.outputAsymId')
+                tokens = len(integers(result, 'batch.features.asymId'))
+                for name, want in (('asym', asym), ('sym', sym)):
+                    got = integers(result, f'batch.features.{name}Id')
+                    self.assertEqual([got[source.index(c + 1)] for c in range(len(want))], want, name)
+                    self.assertEqual(len(set(source[:tokens])), len(want))
+
+    def test_rf3_sequence_input_units_are_named_A_B(self):
+        # A --sequence input names its chains A, B, ... as AtomWorks' chain id
+        # generator does, so its units rank in chain order.
+        path = self.root / 'sequence'
+        path.mkdir()
+        result = subprocess.run([str(self.binary), str(path), '--no-weights', '--wide-tokens',
+                                 '--family=rosettafold3', '--sequence=GSA:GSHM:GSA', '--seed=7'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        features = entries(path)
+        source = integers(features, 'batch.outputAsymId')
+        first = [source.index(c) for c in (1, 2, 3)]
+        self.assertEqual([integers(features, 'batch.features.asymId')[t] for t in first], [1, 2, 3])
+        self.assertEqual([integers(features, 'batch.features.symId')[t] for t in first], [1, 1, 2])
+
     def test_openbind_annotated_reversed_and_cyclic_peptides(self):
         for sequence, positions in [('CC', (1, 2)), ('CAC', (1, 3))]:
             for reverse in (False, True):
