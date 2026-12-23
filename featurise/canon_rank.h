@@ -796,7 +796,10 @@ inline std::vector<char> conformerStereoCentres(const Graph& g, const std::vecto
   std::vector<char> flag(m.atoms.size(), 0), cip;
   legacyStereoPerception(g, m, includeUnassigned ? &flag : nullptr, &cip);
   std::vector<char> out(m.atoms.size(), 0);
-  for (size_t i = 0; i < out.size(); ++i) out[i] = cip[i] || (includeUnassigned && flag[i]);
+  // (every atom whose tag the perception keeps - a CIP-coded centre, and a ring cis/trans atom, which keeps its tag
+  // and gets no code - as stock atomworks' get_chiral_centers takes every stereogenic tag; colabfold-jax's
+  // FindMolChiralCenters reports the CIP-coded ones alone)
+  for (size_t i = 0; i < out.size(); ++i) out[i] = cip[i] || m.atoms[i].tag != CHI_UNSPECIFIED || (includeUnassigned && flag[i]);
   return out;
 }
 

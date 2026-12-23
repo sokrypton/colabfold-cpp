@@ -30,19 +30,16 @@ def table():
   with rdBase.BlockLogs():
     for z in range(1, 119):
       symbol = pt.GetElementSymbol(z)
-      masks, accepts = [], []
+      masks = []
       for charge in CHARGES:
-        mask = accept = 0
+        mask = 0
         for valence in SUMS:
           spec = ('%+d' % charge) if charge else ''
           mol = Chem.MolFromSmiles('[%sH%d%s]' % (symbol, valence, spec))
-          if mol is not None:
-            accept |= 1 << valence
-            if mol.GetAtomWithIdx(0).GetNumRadicalElectrons() == 0:
-              mask |= 1 << valence
+          if mol is not None and mol.GetAtomWithIdx(0).GetNumRadicalElectrons() == 0:
+            mask |= 1 << valence
         masks.append(mask)
-        accepts.append(accept)
-      rows.append((symbol.upper(), pt.GetDefaultValence(z), masks, accepts))
+      rows.append((symbol.upper(), pt.GetDefaultValence(z), masks))
   return rdkit.__version__, rows
 
 
@@ -51,14 +48,11 @@ def render_cpp(version, rows):
          '// Each element (upper case): for charges -4..+4, a mask over bond-order sums 0..12 that RDKit takes as [XHn+c]',
          '// with no radical (atomworks link_chemistry._is_valid_rdkit_valence); and its default valence',
          '// (GetDefaultValence: link_chemistry.infer_link_order).',
-         '// accepts: the same over every sum RDKit sanitises at all, radical or not (a CCD component whose atom exceeds it',
-         '// is one RDKit refuses: featurise.h componentStereoCentres).',
-         'struct RdkitValenceRow { const char* element; int defaultValence; unsigned short masks[9], accepts[9]; };',
+         'struct RdkitValenceRow { const char* element; int defaultValence; unsigned short masks[9]; };',
          'inline const RdkitValenceRow* rdkitValenceRows(size_t& count) {',
          '  static const RdkitValenceRow rows[] = {']
-  for symbol, default, masks, accepts in rows:
-    out.append('    {"%s", %d, {%s}, {%s}},' % (symbol, default, ', '.join(str(m) for m in masks),
-                                                ', '.join(str(m) for m in accepts)))
+  for symbol, default, masks in rows:
+    out.append('    {"%s", %d, {%s}},' % (symbol, default, ', '.join(str(m) for m in masks)))
   out += ['  };', '  count = sizeof(rows) / sizeof(rows[0]);', '  return rows;', '}', '']
   return '\n'.join(out)
 
@@ -68,16 +62,12 @@ def render_js(version, rows):
          '// Each element (upper case): for charges -4..+4, a mask over bond-order sums 0..12 that RDKit takes as [XHn+c]',
          '// with no radical (atomworks link_chemistry._is_valid_rdkit_valence). LocalFold holds it to rdkit_valence.inc.',
          'export const RDKIT_VALENCE = Object.freeze({']
-  for symbol, _, masks, _ in rows:
+  for symbol, _, masks in rows:
     out.append('  %s: [%s],' % (symbol if symbol.isalpha() else '"%s"' % symbol, ', '.join(str(m) for m in masks)))
   out += ['});', '', '// RDKit\'s default valence (GetDefaultValence: link_chemistry.infer_link_order)',
           'export const RDKIT_DEFAULT_VALENCE = Object.freeze({']
-  for symbol, default, _, _ in rows:
+  for symbol, default, _ in rows:
     out.append('  %s: %d,' % (symbol if symbol.isalpha() else '"%s"' % symbol, default))
-  out += ['});', '', '// every bond-order sum RDKit sanitises at all, radical or not (a CCD component that exceeds it is one RDKit refuses)',
-          'export const RDKIT_ACCEPTED_VALENCE = Object.freeze({']
-  for symbol, _, _, accepts in rows:
-    out.append('  %s: [%s],' % (symbol if symbol.isalpha() else '"%s"' % symbol, ', '.join(str(m) for m in accepts)))
   out += ['});', '']
   return '\n'.join(out)
 

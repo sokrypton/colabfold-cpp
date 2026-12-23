@@ -377,9 +377,11 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
 
 // a CCD component's stereocentres, as rf3's featuriser finds them (atomworks 3.0.4 get_chiral_centers on the
 // component's RDKit molecule; colabfold-jax chiral_features._cif_centres): RDKit's legacy perception on the molecule its
-// conformer hands - the ideal coordinates, else the model ones - with every centre given a CIP code; a component with no
-// hydrogens, or with no usable conformer (none, or flat), takes every possible centre (implicit hydrogens). A component
-// RDKit will not sanitise has none. Built-in and userCCD components alike, checked against stock RF3. Per atom of
+// conformer hands - the ideal coordinates, else the model ones - with every atom whose chiral tag survives (a CIP-coded
+// centre, a ring cis/trans atom); a component with no hydrogens, or with no usable conformer (none, or flat), takes
+// every possible centre (implicit hydrogens). Never a metal, an aromatic atom bonded to one, or a P or S bonded to two
+// oxygens. Built-in and userCCD
+// components alike, checked against stock RF3. Per atom of
 // `atoms` (by name), [from, from + count) (featurise.js twin).
 inline std::vector<char> componentStereoCentres(const CompGraph& graph, const std::vector<CompAtom>& atoms, int from, int count) {
   std::vector<char> out(atoms.size(), 0);
@@ -430,35 +432,12 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
     if (fx == index.end() || fy == index.end()) continue;
     neighbours[fx->second].push_back(fy->second); neighbours[fy->second].push_back(fx->second);
   }
-  // (a component RDKit will not sanitise - an atom's bond-order sum past what its element and charge take - is one
-  // _cif_centres gives no centre at all; a bond from a non-metal to a metal does not count against it, RDKit's
-  // cleanupOrganometallics making it dative)
+  // (a metal: an aromatic atom bonded to one is not a centre, below. A component whose valences RDKit would refuse
+  // still has its centres - atomworks rescues its sanitisation by re-deriving charges, ccd_code_to_rdkit)
   static const std::set<std::string> NON_METALS = {"H", "D", "HE", "B", "C", "N", "O", "F", "NE", "SI", "P", "S", "CL", "AR",
                                                    "AS", "SE", "BR", "KR", "TE", "I", "XE", "AT", "RN"};
   std::vector<char> metal(graph.names.size());
   for (size_t k = 0; k < graph.names.size(); ++k) metal[k] = !NON_METALS.count(upper(graph.elements[k]));
-  std::vector<int> sums(graph.names.size(), 0), toMetal(graph.names.size(), 0);
-  for (auto& [x, y, order] : graph.bonds) {
-    const auto fx = index.find(x), fy = index.find(y);
-    if (fx == index.end() || fy == index.end()) continue;
-    const int o = order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;
-    sums[fx->second] += o; sums[fy->second] += o;
-    if (metal[fy->second]) toMetal[fx->second] += o;
-    if (metal[fx->second]) toMetal[fy->second] += o;
-  }
-  {
-    size_t rowCount = 0;
-    const RdkitValenceRow* rows = rdkitValenceRows(rowCount);
-    auto accepted = [](const RdkitValenceRow& row, int charge, int sum) { return sum > 12 || ((row.accepts[charge + 4] >> sum) & 1); };
-    for (size_t k = 0; k < graph.names.size(); ++k) {
-      const std::string e = upper(graph.elements[k]);
-      const RdkitValenceRow* row = nullptr;
-      for (size_t r = 0; r < rowCount; ++r) if (e == rows[r].element) row = &rows[r];
-      const int charge = k < graph.charges.size() ? graph.charges[k] : 0;
-      if (row == nullptr || charge < -4 || charge > 4) continue;
-      if (!accepted(*row, charge, sums[k]) && (metal[k] || !accepted(*row, charge, sums[k] - toMetal[k]))) return out;
-    }
-  }
   // (the hand its conformer gives each atom - RDKit's assignChiralTypesFrom3D: an atom with 3+ explicit neighbours
   // and 4 in all (3 for S, Se, P, As) is tagged by the signed volume of its first three neighbours in bond order,
   // |V| > 0.1, CCW when positive; with no usable conformer - none, or a flat one, every z the same - atomworks embeds
@@ -505,6 +484,15 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
     bool toMetalAtom = false;
     for (int m : heavy) if (metal[m]) toMetalAtom = true;
     if (aromaticAtom[k] && toMetalAtom) centres[h] = 0;
+    // (and a metal never: atomworks tags one, or does not, by where its own random embedding puts the metal against
+    // the plane of its first three ligands - a heme's iron at no seed, cobalamin's cobalt at every one, chlorophyll's
+    // magnesium at some - which no dictionary conformer predicts: featurise.js)
+    if (metal[k]) centres[h] = 0;
+    // (nor a phosphorus or sulfur bonded to two oxygens or more - a phosphate's, a sulfate's: _is_false_positive_tetrahedral)
+    const std::string element = upper(graph.elements[k]);
+    int oxygens = 0;
+    for (int m : heavy) if (upper(graph.elements[m]) == "O") ++oxygens;
+    if ((element == "P" || element == "S") && oxygens >= 2) centres[h] = 0;
   }
   for (int i = from; i < from + count; ++i) {
     const auto f = std::find(graph.names.begin(), graph.names.end(), atoms[i].name);
