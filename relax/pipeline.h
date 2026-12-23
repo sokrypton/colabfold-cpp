@@ -43,6 +43,7 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
     for (const auto& ch : prediction.chains) for (const Residue& R : ch) if (R.atoms.empty()) fail("residue " + R.name + " " + R.id + " has no atoms: AlphaFold's relax takes only well-defined residues");
     RelaxResult out; CleanInfo ci;
     Structure clean = cleanProtein(prediction, opt.seed, ci);
+    if (clean.chains.empty()) return out;   // all chains removed: no atoms to minimize or compute RMSD over
     std::set<int> exclude;
     double violations = 1e30; unsigned seed = opt.seed;
     const double kR = opt.stiffness * 4.184 * 100, tol = opt.tolerance;   // kJ/mol/nm^2, kJ/mol/nm
