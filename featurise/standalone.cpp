@@ -861,23 +861,30 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   return runFold(fold, a);
 }
 
-// --serve=<dir>: stay up with this model's weights resident, folding each job handed to <dir> by --server=<dir>. Which
-// port, model and process serve there, and the featuriser's flags for that model, are written there for those commands.
-static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>& serverArgs,
-                     const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
+// Check the caller's flags before AF2 adds its --defaults input limits.
+static void prepareServeDir(const Run& run, const PortSpec& p) {
   for (auto& f : run.list)
     if (inputFlags().count(flagName(f)))
       throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-" + p.port + " --server=<dir> --job=...");
   const std::string dir = run.args.option("serve");
   fetch::makeDirs(dir);
+}
+
+// Monomers 1 and 2 need --defaults itself to choose the depth per job, with or without templates.
+static const std::set<std::string> AF2_FEATURE_DEFAULTS = {"recycles", "use-dropout", "seed", "defaults", "max-msa", "max-extra"};
+
+// --serve=<dir>: stay up with this model's weights resident, folding each job handed to <dir> by --server=<dir>. Which
+// port, model and process serve there, and the featuriser's flags for that model, are written there for those commands.
+static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>& serverArgs,
+                     const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
+  if (p.port != "af2") prepareServeDir(run, p);   // AF2 checks the caller's flags before applying --defaults
+  const std::string dir = run.args.option("serve");
   // (with what the server's own defaults need - a steered default sampler, its steering tables - since a client's command
   // need not name them)
   std::string featuriser;
-  // AF2 consumes these in both preparation and inference; client overrides come first.
   if (p.port == "af2")
     for (auto& f : run.list)
-      if (flagName(f) == "recycles" || flagName(f) == "use-dropout" || flagName(f) == "seed")
-        featuriser += f + "\n";
+      if (AF2_FEATURE_DEFAULTS.count(flagName(f))) featuriser += f + "\n";
   for (auto& f : plus(extra, p.lineExtra(run.args))) featuriser += f + "\n";
   writeText(dir + "/featurise", featuriser);
   writeText(dir + "/port", p.port + "\n");
@@ -926,7 +933,7 @@ static int serverClient(Run& run, const PortSpec& p) {
       if (l.empty()) continue;
       // a server setting the client names itself is the client's: AF2's featuriser refuses a second --seed under dropout
       const std::string n = flagName(l);
-      if ((n == "recycles" || n == "seed" || n == "use-dropout") &&
+      if (AF2_FEATURE_DEFAULTS.count(n) &&
           std::any_of(run.list.begin(), run.list.end(), [&](const std::string& f) { return flagName(f) == n; }))
         continue;
       extra.push_back(l);
@@ -1058,6 +1065,12 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("server").empty()) return serverClient(run, p);
   if (run.args.has("use-dropout") && run.model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
+  const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
+  const bool cifInput = !many && normalizedJob(run.list);
+  if (cifInput) checkCifJobFlags(run.list, run.out, "af2");
+  else if (!many) checkNonCifFlags(run.list);
+  fetch::ModelWeights w = weightsFor(run, "af2");
+  if (!run.args.option("serve").empty()) prepareServeDir(run, p);
   // --defaults: ColabFold's own settings for this model where the command sets none (run_defaults.h af2RunSettings)
   if (run.args.has("defaults")) {
     Af2RunDefaults d;
@@ -1073,11 +1086,6 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
     if (unset("max-extra")) list.push_back("--max-extra=" + std::to_string(d.maxExtra));
     run.args = Args(run.list);
   }
-  const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
-  const bool cifInput = !many && normalizedJob(run.list);
-  if (cifInput) checkCifJobFlags(run.list, run.out, "af2");
-  else if (!many) checkNonCifFlags(run.list);
-  fetch::ModelWeights w = weightsFor(run, "af2");
   std::string bundle = w.dirs[0];
   std::vector<std::string> foldArgs = {"--weights=" + bundle};
   std::string warm = many ? "" : af2WarmShape(run.args);
