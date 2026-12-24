@@ -383,6 +383,13 @@ inline void distogramWeights(Walk& w, const std::string& p, const Dialect& d) {
 }
 
 inline void trunkWeights(Walk& w, const Dialect& d, bool& dialectWritten) {
+  // HelixFold3: its featuriser is held to colabfold-jax's (variants.h), its network is not ported - the triangle
+  // multiplications' biases, the MSA and template stacks' outer residuals, sequence-index RoPE in the diffusion
+  // transformer and slot RoPE in its atom attention, its own atom-level confidence head - and a walk over its blob with
+  // AlphaFold 3's network would leave every one of those out and fold anyway. Refused until they are written
+  if (d.t->name == "helixfold3")
+    throw std::runtime_error("helixfold3's network is not ported to this binary yet (only its featuriser is): "
+                             "cf-af3 cannot fold it");
   // Mol-1: the PairMixer stack before the pairformer, and the pairformer at its own width between two bias-free
   // adapters (trunk_pair_in, trunk_pair_out) - stated by the dialect and checked against the tensors
   const bool hasMixer = w.S.has(PAIRMIXER + "/single_attention_q_projection/bias");
