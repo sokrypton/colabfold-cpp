@@ -644,7 +644,7 @@ inline Af3Export exportAf3(const Args& args) {
   // the conformers' seed: --seed, else the job's own modelSeeds[0] (as af2_export.h takes it, and as the page draws
   // them from the fold's seed), else a fixed one - a job folded at its modelSeeds and the same job at --seed=<that> are
   // one fold, as AlphaFold 3 has them
-  std::string conformerSeed = "20260831";
+  std::string conformerSeed = "20260831";             // (and Helico's predicted contacts' seed, --contacts=mfold)
   if (haveJob) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     std::string text = readFile(args.option("job"));
@@ -1281,7 +1281,7 @@ inline Af3Export exportAf3(const Args& args) {
     if (args.option("contacts") == "mfold") {      // (predicted here, by cf-mfold: helico_contacts.h predictedContacts)
       std::string from;
       const std::string text = predictedContacts(batch, args.option("mfold"), args.option("mfold-weights"),
-                                                 args.option("mfold-ensemble"), (uint64_t)jsParseFloat(args.option("seed", "20260831")), from);
+                                                 args.option("mfold-ensemble"), (uint64_t)jsParseFloat(args.option("seed", conformerSeed)), from);
       out.said.push_back(from);
       if (!args.option("mfold-out").empty()) {      // (--mfold-out=<file>: the predicted map kept, for a page to draw)
         std::ofstream keep(args.option("mfold-out"), std::ios::binary);
