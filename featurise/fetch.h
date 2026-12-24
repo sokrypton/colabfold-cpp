@@ -390,6 +390,10 @@ inline std::string portOf(const std::string& name) {
     return "ef2";
   if (name == "bioemu2") return "bioemu2";
   if (name == "rfd4p") return "rfd4p";
+  // (HelixFold3: its featuriser is here, its network is not - af3_weights.h trunkWeights; refused by name)
+  if (name == "helixfold3")
+    throw std::runtime_error("helixfold3's network is not ported yet (only its featuriser, af3-featurise --family=helixfold3): "
+                             "no binary folds it");
   throw std::runtime_error("no model " + name + ": " + modelNames());
 }
 inline ModelWeights model(const std::string& root, const std::string& name) {
