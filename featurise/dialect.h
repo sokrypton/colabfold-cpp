@@ -187,6 +187,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.helixfold3Conformers = flag(r, "helixfold3Conformers");
   f.hf3EmptyTemplates = flag(r, "hf3EmptyTemplates");
   f.hf3Features = flag(r, "hf3Features");
+  f.hf3TemplateFeatures = flag(r, "hf3TemplateFeatures");
   f.dedupeUnpairedMsa = flag(r, "dedupeUnpairedMsa");
   f.canonicalSmilesNames = flag(r, "canonicalSmilesNames");
   f.emptyTemplateGapAll = flag(r, "emptyTemplateGapAll");
@@ -232,7 +233,7 @@ inline bool featuriserOnlyKey(const std::string& key) {
                                      "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
                                      "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets",
                                      "mainMsaKeepRepeats", "helixfold3Conformers", "hf3EmptyTemplates", "hf3Features",
-                                     "dedupeUnpairedMsa"};
+                                     "dedupeUnpairedMsa", "hf3TemplateFeatures"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }

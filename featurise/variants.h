@@ -54,7 +54,16 @@ inline const std::vector<FamilyVariant>& familyVariants() {
       {"helixfold3", "alphafold3", {{"helixfold3Conformers", "true"}, {"translateConformers", "false"},
                                     {"dropTerminalAtoms", "s:all"}, {"dedupeSelfMsa", "true"}, {"hf3EmptyTemplates", "true"},
                                     {"paddedAtomKeys", "true"}, {"maskPaddedKeys", "true"}, {"keepLigandLeavingAtoms", "true"},
-                                    {"ligandMsaUnk", "true"}, {"mseResidue", "s:atomised"}, {"ccdUnknownResidue", "true"}, {"hf3Features", "true"}, {"dedupeUnpairedMsa", "true"}}},
+                                    {"ligandMsaUnk", "true"}, {"mseResidue", "s:atomised"}, {"ccdUnknownResidue", "true"}, {"hf3Features", "true"}, {"dedupeUnpairedMsa", "true"},
+                                    // its network (colabfold-jax model_config.py's tuples that name helixfold3)
+                                    {"symmetriseBonds", "true"}, {"rawRefCharge", "true"}, {"keyMaskedAtomAttention", "true"},
+                                    {"projectedRelpos", "true"}, {"swapTransposedBias", "true"}, {"templateMeanOverAllSlots", "true"},
+                                    {"templateStackOuterResidual", "true"}, {"distogramBias", "true"}, {"preSymmetrisedPde", "true"},
+                                    {"padSingleCondUnknownDna", "true"}, {"targetDnClass", "true"}, {"preTrunkQuery", "true"},
+                                    {"fusedTemplateEmbedder", "true"}, {"hf3TemplateFeatures", "true"},
+                                    {"relposSameResidue", "true"}, {"msaDoubleAddPair", "true"}, {"bf16TriAttBias", "true"},
+                                    {"templateMultichainMask", "true"}, {"seqIndexRope", "true"}, {"samplerGammaTokenCutoff", "1400"}, {"keysUidFromQueriesLayout", "true"},
+                                    {"msaDepth", "4096"}}},     // (HELIXFOLD3_SETTINGS evoformer.num_msa)
       {"helico", "protenix2", {{"msaFree", "true"}, {"dedupeSelfMsa", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
                               {"ccdRestype", "false"}, {"targetDnClass", "false"}, {"protenixDnClass", "false"},
                               {"atomizedUnknownRestype", "s:nucleic"}, {"entityKey", "s:helico"},

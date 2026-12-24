@@ -372,11 +372,11 @@ inline std::string ccd(const std::string& root) {
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico", "helixfold3"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico, helixfold3 (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)
@@ -390,10 +390,6 @@ inline std::string portOf(const std::string& name) {
     return "ef2";
   if (name == "bioemu2") return "bioemu2";
   if (name == "rfd4p") return "rfd4p";
-  // (HelixFold3: its featuriser is here, its network is not - af3_weights.h trunkWeights; refused by name)
-  if (name == "helixfold3")
-    throw std::runtime_error("helixfold3's network is not ported yet (only its featuriser, af3-featurise --family=helixfold3): "
-                             "no binary folds it");
   throw std::runtime_error("no model " + name + ": " + modelNames());
 }
 inline ModelWeights model(const std::string& root, const std::string& name) {

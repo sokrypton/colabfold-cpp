@@ -360,8 +360,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     }
   if (D.chiralCentres) addChiralCentres(E, batch);
 
-  bool fused = D.fusedDistogramBins > 0 || D.boltz2TemplateFeatures || D.rosettafold3TemplateFeatures;
-  int width = D.boltz2TemplateFeatures ? 109 : D.rosettafold3TemplateFeatures ? 66
+  bool fused = D.fusedDistogramBins > 0 || D.boltz2TemplateFeatures || D.rosettafold3TemplateFeatures || D.hf3TemplateFeatures;
+  int width = D.boltz2TemplateFeatures ? 109 : D.rosettafold3TemplateFeatures ? 66 : D.hf3TemplateFeatures ? 108
             : D.fusedDistogramBins > 0 ? D.fusedDistogramBins + 1 + 2 * D.fusedRestypes + 4 : 0;
   if ((int)slots.size() > TEMPLATES)
     throw std::runtime_error(std::to_string(slots.size()) + " template slots; every family folds with at most " + std::to_string(TEMPLATES));
@@ -426,6 +426,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   for (size_t k = 0; k < passes.size(); ++k) {
     const Pass& p = passes[k];
     std::string q = "template." + std::to_string(k);
+    std::vector<int> passAatype;
     bool covered = !((D.templateVisibilityByCoverage || D.chaiTemplates) && !p.real && !p.mean);
     E.m(q + ".repeat", covered ? p.repeat : 0);
     if (p.real) {
@@ -445,18 +446,31 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
           if (!any) aatype[t] = 21;
         }
       if (D.hf3EmptyTemplates && msaMode) for (int t = 0; t < tokens; ++t) if (hf3NonProtein(t)) aatype[t] = 21;
+      passAatype = aatype;
       E.i(q + ".aatype", aatype);
     } else {
       std::vector<int> aatype(tokens, p.mean ? 0 : p.emptyAatype);
       for (int t : masked) if (!batch.isRna[t] && !batch.isDna[t]) aatype[t] = UNK_AATYPE;
       if (D.hf3EmptyTemplates && msaMode) for (int t = 0; t < tokens; ++t) if (hf3NonProtein(t)) aatype[t] = 21;
+      passAatype = aatype;
       E.i(q + ".aatype", aatype);
     }
     if (fused) {
       std::vector<int> idx;
       std::vector<float> val;
       int K = 1;
-      if (p.mean) {
+      if (D.hf3TemplateFeatures) {
+        // (the slot's own restypes, as the reference reads them: after the GAP and zero padding above)
+        static const std::vector<float> none;
+        FusedRows rows = p.real ? hf3Rows(&slots[p.slot].slot, passAatype, slots[p.slot].mask, tokens) : hf3Rows(nullptr, passAatype, none, tokens);
+        if (!p.real) {    // (an empty slot reads no mask: every pair's row is its two restype columns)
+          rows.fill = [types = passAatype, tokens](int i, int j, std::vector<float>& row) {
+            if (types[j] >= 0 && types[j] < 32) row[44 + types[j]] = 1;
+            if (types[i] >= 0 && types[i] < 32) row[76 + types[i]] = 1;
+          };
+        }
+        sparseRows([&](size_t r, std::vector<float>& d) { rows.fill((int)(r / tokens), (int)(r % tokens), d); }, pairs, width, idx, val, K);
+      } else if (p.mean) {
         sparseRows([&](size_t r, std::vector<float>& d) { std::copy(meanFeatures.begin() + r * width, meanFeatures.begin() + (r + 1) * width, d.begin()); },
                    pairs, width, idx, val, K);
       } else if (p.real) {
@@ -941,7 +955,7 @@ inline Af3Export exportAf3(const Args& args) {
     return m.component.code == "UNK" && typed.at(m.chain).at(m.position - 1) == 'X' && !D.unknownMasked;   // (opendde_v2 masks an X)
   }), o.modifications.end());
   // helixfold3: what is held to colabfold-jax's featurisation is a protein, DNA or RNA chain of standard residues, an
-  // alignment, and a CCD ligand. The rest of its featuriser (a modified residue's kept leaving atoms and unknown restype,
+  // alignment, a template, and a CCD ligand. The rest of its featuriser (a modified residue's kept leaving atoms and unknown restype,
   // MSE as atoms, the CCD UNK, a SMILES ligand's shared name, a free standard residue as one token, its chain order:
   // protein, RNA, DNA, ligand) is not written here, so such an input is refused by name rather than featurised as AF3
   if (dialectRow(familyName).name == "helixfold3") {
@@ -1374,18 +1388,16 @@ inline Af3Export exportAf3(const Args& args) {
   bool msaMode = alignment.present || jobAlignment || args.has("search") || args.has("search-templates")
                  || !args.option("template").empty() || !args.option("template-search-chains").empty();
   for (auto& list : jobTemplates) msaMode = msaMode || !list.empty();
-  // helixfold3: its template features (HelixFold3TemplateEmbedding's) are not written here - refused, not built as AF3's
-  if (dialectRow(familyName).name == "helixfold3") {
-    bool any = !args.option("template").empty() || args.has("search-templates") || !args.option("template-search-chains").empty();
-    for (auto& list : jobTemplates) any = any || !list.empty();
-    if (any) throw std::runtime_error("helixfold3 does not take a template yet (that part of its featuriser is not ported)");
-  }
   addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode);
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);
   try { out.pdb = pdbTemplateText(batch, haveJob ? &request.bonds : nullptr, &out.chainIds); }
   catch (const std::exception& e) { out.said.push_back(std::string("no PDB template (") + e.what() + "); the native writer will name residues itself"); }
+  // helixfold3 predicts every polymer residue's OXT and OP3 (dropTerminalAtoms "s:all") and WRITES an OXT only at a chain's
+  // last residue and an OP3 only at its first (its output label mask, helixfold/infer_scripts; colabfold-jax
+  // confidences.helixfold3_written_atoms): the template's other terminal atoms go, so neither writer emits them
+  if (dialectRow(familyName).name == "helixfold3" && !out.pdb.empty()) out.pdb = hf3WrittenAtoms(out.pdb);
   for (auto& sp : batch.ligandSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   for (auto& sp : batch.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   return out;

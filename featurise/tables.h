@@ -72,6 +72,7 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool helixfold3Conformers;         // helixfold3: standard residues on PaddleHelix's CCD frames, as-is (helixfold3Conformers)
   bool dedupeUnpairedMsa;           // helixfold3: a protein chain's unpaired rows deduplicated, insertions ignored
   bool hf3Features;                 // helixfold3: atom tokens' names blank, a DNA query row its restype, the merged MSA's profile
+  bool hf3TemplateFeatures;         // helixfold3: its own 108 fused template features (HelixFold3TemplateEmbedding)
   bool hf3EmptyTemplates;           // helixfold3: with no alignment and no template every empty slot GAP, else AF3's zero
                                     // slots with every non-protein token GAP (pipeline_aa_utils.mock_msa_template_if_nonexist)
   bool intellifold2Conformers;      // intellifold2: standard residues on its CCD cache's Computed conformer, uncentred
