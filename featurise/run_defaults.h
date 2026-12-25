@@ -63,5 +63,5 @@ inline bool af2RunSettings(const std::string& model, Af2RunDefaults& d) {
   return false;
 }
 
-inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, opendde, opendde_v2, helico, mol1, intellifold2, rosettafold3, openbind0, openfold3"; }
+inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, protenix1, opendde, opendde_v2, helico, mol1, intellifold2, rosettafold3, openbind0, openfold3, helixfold3"; }
 }  // namespace lf
