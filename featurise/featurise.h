@@ -1727,7 +1727,11 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   // helixfold3 (colabfold-jax model_features.py _hf3_features, _hf3_profile): an atom token's name characters blank
   // (pipeline_aa_utils fills them for standard residues only); a DNA token's query row its restype; the profile of a
   // protein or RNA token the class frequencies over every live row of the merged MSA, a DNA or ligand token's the gap
+  // (the names the structure is WRITTEN with keep them: helixfold3 writes a ligand's atoms named, C1 O1 ..., where its
+  // model input carries none)
+  std::vector<int> hf3WrittenNames;
   if (o.hf3Features) {
+    hf3WrittenNames = b.refAtomNameChars;
     for (int t = 0; t < tokens; ++t) {
       int live = 0;
       for (int k = 0; k < DENSE; ++k) live += b.refMask[(size_t)t * DENSE + k] > 0;
@@ -1784,7 +1788,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     }
   }
 
-  b.displayAtomNameChars = b.refAtomNameChars;
+  b.displayAtomNameChars = o.hf3Features ? hf3WrittenNames : b.refAtomNameChars;
   if (o.atomizedElementNames) {
     auto restore = [&](int base, const std::vector<CompAtom>& atoms) {
       for (size_t at = 0; at < atoms.size(); ++at) writeAtomName(b.displayAtomNameChars, (base + (int)at) * DENSE, atoms[at].name, atoms[at].element, false);
