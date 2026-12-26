@@ -102,28 +102,29 @@ inline Token parseToken(const string& tok) {
     size_t i = 0;
     while (i < tok.size() && isalpha((unsigned char)tok[i])) ++i;
     out.chainId = tok.substr(0, i);
-    const size_t dash = tok.find('-', i);
-    const string startStr = tok.substr(i, dash == string::npos ? string::npos : dash - i);
-    if (startStr.empty()) {
+    size_t startEnd = i;
+    if (startEnd < tok.size() && tok[startEnd] == '-') ++startEnd;
+    while (startEnd < tok.size() && isdigit((unsigned char)tok[startEnd])) ++startEnd;
+    const string startStr = tok.substr(i, startEnd - i);
+    if (startStr.empty() || startStr == "-") {
       fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
       exit(1);
     }
-    for (const char c : startStr) {
-      if (!isdigit((unsigned char)c)) {
-        fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
-        exit(1);
-      }
-    }
     out.start = atoi(startStr.c_str());
     out.end = out.start;
-    if (dash != string::npos) {
-      const string endStr = tok.substr(dash + 1);
-      if (endStr.empty()) {
+    if (startEnd < tok.size()) {
+      if (tok[startEnd] != '-') {
         fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
         exit(1);
       }
-      for (const char c : endStr) {
-        if (!isdigit((unsigned char)c)) {
+      const string endStr = tok.substr(startEnd + 1);
+      if (endStr.empty() || endStr == "-") {
+        fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
+        exit(1);
+      }
+      size_t j = endStr[0] == '-' ? 1 : 0;
+      for (; j < endStr.size(); ++j) {
+        if (!isdigit((unsigned char)endStr[j])) {
           fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
           exit(1);
         }
@@ -556,6 +557,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
     bool have = false;
     atoms::AtomArray preserved;
     vector<int> originalResId;
+    vector<int> originalAtomIdx;
     std::map<int, std::pair<int, int>> tokenOffsets;
   };
   auto buildRunPreserved = [&](const Run& run) {
@@ -594,7 +596,10 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       for (size_t r = 0; r + 1 < rb.size(); ++r) {
         for (int i = rb[r]; i < rb[r + 1]; ++i) segment.site.resId[i] = nextResId + (int)r;
       }
-      for (const int idx : selected) out.originalResId.push_back(in.site.resId[idx]);
+      for (const int idx : selected) {
+        out.originalResId.push_back(in.site.resId[idx]);
+        out.originalAtomIdx.push_back(idx);
+      }
       out.tokenOffsets[(int)tokIdx] = {cursor, cursor + (int)segment.n()};
       cursor += (int)segment.n();
       nextResId += (int)rb.size() - 1;
@@ -643,6 +648,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
   bool haveAssembled = false;
   atoms::AtomArray assembled;
   vector<int> originalResId;
+  vector<int> originalAtomIdx;
 
   auto processRun = [&](const Run& run, const Prepared& prep) {
     const int chainType = resolveRunChainType(run);
@@ -657,6 +663,8 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       haveAssembled = true;
       originalResId.insert(originalResId.end(), prep.originalResId.begin(),
                            prep.originalResId.end());
+      originalAtomIdx.insert(originalAtomIdx.end(), prep.originalAtomIdx.begin(),
+                             prep.originalAtomIdx.end());
     }
     int runTail = runStart + (prep.have ? (int)prep.preserved.n() : 0);
     std::map<int, std::pair<int, int>> live;
@@ -695,6 +703,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       }
       firstExpandable = false;
       originalResId.insert(originalResId.begin() + insertPosition, EXPANDABLE_SEGMENT_RES_ID);
+      originalAtomIdx.insert(originalAtomIdx.begin() + insertPosition, -1);
       for (auto& [k, se] : live) {
         if (se.first >= insertPosition) ++se.first;
         if (se.second >= insertPosition) ++se.second;
@@ -718,15 +727,68 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       for (int i = unblocked; i < (int)assembled.n(); ++i) reorder.push_back(i);
       for (int i = 0; i < unblocked; ++i) reorder.push_back(i);
       assembled = atoms::slice(assembled, reorder);
-      vector<int> moved(reorder.size());
-      for (size_t i = 0; i < reorder.size(); ++i) moved[i] = originalResId[reorder[i]];
-      originalResId = moved;
+      vector<int> moved(reorder.size()), movedIdx(reorder.size());
+      for (size_t i = 0; i < reorder.size(); ++i) {
+        moved[i] = originalResId[reorder[i]];
+        movedIdx[i] = originalAtomIdx[reorder[i]];
+      }
+      originalResId = std::move(moved);
+      originalAtomIdx = std::move(movedIdx);
     }
     pending.clear();
   }
   if (!haveAssembled && !pending.empty()) {
     for (auto& [prun, pprep] : pending) processRun(prun, pprep);
     pending.clear();
+  }
+
+  // Restore input bonds whose two endpoints landed in different preserved slices or chains,
+  // excluding polymer backbone links (e.g. C-N or O3'-P) between residues that are no longer
+  // consecutive neighbours in the assembled chain order.
+  if (!in.bonds.empty() && !originalAtomIdx.empty()) {
+    std::map<int, vector<int>> srcToDst;
+    for (size_t dst = 0; dst < originalAtomIdx.size(); ++dst) {
+      if (originalAtomIdx[dst] >= 0) srcToDst[originalAtomIdx[dst]].push_back((int)dst);
+    }
+    const vector<int> rb = cif::residueSegments(assembled.site);
+    vector<int> atomToRes(assembled.n(), -1);
+    for (size_t r = 0; r + 1 < rb.size(); ++r) {
+      for (int i = rb[r]; i < rb[r + 1]; ++i) atomToRes[i] = (int)r;
+    }
+    auto isBackboneLink = [&](int aIdx, int bIdx) {
+      const auto pa = cif::polymerizationAtoms(assembled.site.resName[aIdx], assembled.site.chainType[aIdx]);
+      const auto pb = cif::polymerizationAtoms(assembled.site.resName[bIdx], assembled.site.chainType[bIdx]);
+      return !pa.first.empty() && !pb.second.empty() &&
+             assembled.site.atomName[aIdx] == pa.first &&
+             assembled.site.atomName[bIdx] == pb.second;
+    };
+    std::set<std::pair<int, int>> existing;
+    for (const cif::Bond& b : assembled.bonds)
+      existing.insert({std::min(b.u, b.v), std::max(b.u, b.v)});
+    bool added = false;
+    for (const cif::Bond& b : in.bonds) {
+      auto iu = srcToDst.find(b.u), iv = srcToDst.find(b.v);
+      if (iu == srcToDst.end() || iv == srcToDst.end()) continue;
+      if (iu->second.size() != 1 || iv->second.size() != 1) continue;
+      const int du = iu->second[0], dv = iv->second[0];
+      if (du == dv) continue;
+      const int ru = atomToRes[du], rv = atomToRes[dv];
+      if (ru != rv) {
+        const bool sameChain = assembled.site.chainId[du] == assembled.site.chainId[dv];
+        if (isBackboneLink(du, dv) && !(sameChain && rv == ru + 1)) continue;
+        if (isBackboneLink(dv, du) && !(sameChain && ru == rv + 1)) continue;
+      }
+      const int u = std::min(du, dv), v = std::max(du, dv);
+      if (existing.insert({u, v}).second) {
+        assembled.bonds.push_back({u, v, b.type});
+        added = true;
+      }
+    }
+    if (added) {
+      std::stable_sort(assembled.bonds.begin(), assembled.bonds.end(), [](const cif::Bond& x, const cif::Bond& y) {
+        return x.u != y.u ? x.u < y.u : x.v < y.v;
+      });
+    }
   }
 
   // Every chain's lowest residue number becomes 1.
