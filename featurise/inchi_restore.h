@@ -1339,7 +1339,8 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   }
   for (int i = 0; i < n; i += 1) {
     if (!at[i].endpoint) continue;
-    const int vt = tVertex[at[i].endpoint];
+    const int vt = at[i].endpoint < (int)tVertex.size() ? tVertex[at[i].endpoint] : -1;
+    if (vt < 0) throw std::runtime_error("inchi-restore: an endpoint of no tautomeric group");
     BnsVertex& ve = net.vertices[i];
     ve.type |= VT_ENDPOINT;
     int cap = ve.cap - ve.flow;
