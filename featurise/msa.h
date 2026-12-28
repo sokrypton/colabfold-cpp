@@ -613,7 +613,9 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
   // AF3's pairing rule (msa-features.js): no paired MSA without it; with it each chain's unpaired rows that repeat its
   // query or a paired row go. Protenix's / OpenDDE's unpaired MSA carries their paired rows by design and is left as is
   Parsed pairedRows = pairing == 0 && !protenixUnpairedMsa ? Parsed{} : paired;
-  const bool resolved = pairing == 1 && unpaired.ok && !protenixUnpairedMsa;
+  // (an alignment of the query alone gives applyProtenixMsa nothing to rebuild, so its second copy of the query goes here)
+  const bool queryOnly = unpaired.ok && unpaired.a.depth == 1 && (!pairedRows.ok || pairedRows.a.depth <= 1);
+  const bool resolved = pairing == 1 && unpaired.ok && (!protenixUnpairedMsa || queryOnly);
   if (resolved && pairedRows.ok) pairedRows.a = pairedByHits(pairedRows.a, chainOfColumn);
   if (resolved) {
     auto keyOf = [&](const std::string& aligned, int from, int to) {
