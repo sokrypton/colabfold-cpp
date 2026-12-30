@@ -152,7 +152,7 @@ inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::str
   auto one = [&](const std::string& side) -> std::optional<BondRowEnd> {
     std::smatch m;
     if (!std::regex_match(side, m, end)) return std::nullopt;
-    BondRowEnd e{upper(m[1]), std::stoi(m[2]), m[3].matched, m[3].matched ? upper(m[3]) : ""};
+    BondRowEnd e{upper(m[1]), std::stoi(m[2]), m[3].matched, m[3].matched ? m[3].str() : ""};
     return e;
   };
   auto from = one(sides[0]), to = one(sides[1]);
