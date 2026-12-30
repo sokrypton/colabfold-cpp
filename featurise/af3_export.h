@@ -943,11 +943,6 @@ inline Af3Export exportAf3(const Args& args) {
     std::string k;
     for (size_t i = 0; i < request.chainKinds.size(); ++i) k += (i ? "," : "") + request.chainKinds[i];
     kinds = k;
-    const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
-    remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
-    remapSmilesBondAtoms(request.coordinationBonds, polymerCount, smilesRenames);
-    o.bonds = request.bonds;
-    o.coordinationBonds = request.coordinationBonds;
   }
   for (auto& code : ligandCodes) o.ligands.push_back(components.get(code));
   if (!ligandSmiles.empty()) {
@@ -967,6 +962,11 @@ inline Af3Export exportAf3(const Args& args) {
         throw std::runtime_error("--modify=" + spec + ": two modifications on residue " + jsNumber(m.position)
                                  + " of chain " + std::to_string(m.chain));
     o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
+  }
+  if (haveJob) {
+    resolveBondAtoms(request, (int)splitNonEmpty(sequence, ':').size(), o, smilesRenames);
+    o.bonds = request.bonds;
+    o.coordinationBonds = request.coordinationBonds;
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   // (UNK on an X, as a job made from an mmCIF may list it, modifies nothing: the labs' code reads it as the plain X)
