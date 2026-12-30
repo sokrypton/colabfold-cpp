@@ -596,9 +596,17 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     if (seqs != nullptr && seqs->isArray()) for (auto& entry : seqs->a) {
       if (!entry.isObject() || entry.o.empty()) continue;
       auto& [kind, body] = entry.o[0];
-      if ((kind != "protein" && kind != "rna" && kind != "dna") || !body.isObject()) continue;
+      if (!body.isObject()) continue;
+      // (the same number of copies as copiesOf gives below, or a template goes to another chain; what is no count is refused there)
+      if (kind == "proteinChain" || kind == "rnaSequence" || kind == "dnaSequence") {
+        const Json* count = body.get("count");
+        const double n = count != nullptr ? jsToNumber(count) : 1;
+        polymerCopy += jsIsInteger(n) && n >= 1 && n <= 1000000 ? (int)n : 1;
+        continue;
+      }
+      if (kind != "protein" && kind != "rna" && kind != "dna") continue;
       const Json* id = body.get("id");
-      int copies = id != nullptr && id->isArray() ? (int)id->a.size() : 1;
+      const int copies = id != nullptr && id->isArray() ? (int)std::max<size_t>(1, id->a.size()) : 1;
       if (kind != "protein") { polymerCopy += copies; continue; }
       const Json* list = body.get("templates");
       for (int c = 0; c < copies; ++c) {

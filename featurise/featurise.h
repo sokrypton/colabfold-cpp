@@ -391,8 +391,9 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
       for (int k : leavingGroups(l, part->from, part->count, atom, n)) dropOf[li].insert(k);
       continue;
     }
+    if (asym < 0) continue;
     const std::string kind = asym < (int)kinds.size() ? kinds[asym] : "protein";
-    int at = residue - 1, length = asym >= 0 && asym < (int)chains.size() ? (int)chains[asym].size() : 0;
+    int at = residue - 1, length = asym < (int)chains.size() ? (int)chains[asym].size() : 0;
     bool end = kind == "protein" ? at == length - 1 : at == 0;
     if (!end) continue;
     const std::string terminalAtom = kind == "protein" ? "OXT" : "OP3";
@@ -701,7 +702,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       const bool fromPoly = bond.from.asym < (int)chains.size();
       const BondEnd& p = fromPoly ? bond.from : bond.to;
       const BondEnd& l = fromPoly ? bond.to : bond.from;
-      if (!(p.asym < (int)chains.size()) || !(l.asym >= (int)chains.size())) continue;
+      if (p.asym < 0 || !(p.asym < (int)chains.size()) || !(l.asym >= (int)chains.size())) continue;
       if (o.atomizeLigandBonded) ligandBonded.push_back({p.asym, p.residue, l.asym});
       else if (!p.hasAtom || p.atom.empty() || !nonMetal(l)) continue;   // (a bond that names no atom of it needs the whole token)
       if (modificationOf.count({p.asym, p.residue})) continue;
@@ -764,12 +765,19 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           const std::string link = protein ? "OXT" : "OP3";
           bool drops = false;
           for (auto& a : source.atoms) if (a.name == link) drops = a.leaving || (!flagged && !o.protenixConformers);
-          std::set<int> gone;   // (...and the group at a declared bond, as for a ligand)
-          for (auto& bond : o.bonds)
-            for (const BondEnd* e : {&bond.from, &bond.to})
-              if (o.declaredBondLeavingAtoms && e->asym == ci && e->residue == at + 1)
-                for (int k : leavingGroups(source, 0, (int)source.atoms.size(), e->atom, 1)) gone.insert(k);
-          for (int k = 0; drops && k < (int)source.atoms.size(); ++k) source.atoms[k].leaving = source.atoms[k].name == link || gone.count(k);
+          if (drops) {
+            std::set<int> gone;   // (...and the groups at declared bonds, as for a ligand)
+            if (o.declaredBondLeavingAtoms) {
+              std::map<std::string, int> bondCount;
+              for (auto& bond : o.bonds)
+                for (const BondEnd* e : {&bond.from, &bond.to})
+                  if (e->hasAtom && !e->atom.empty() && e->asym == ci && e->residue == at + 1)
+                    ++bondCount[e->atom];
+              for (const auto& [atom, n] : bondCount)
+                for (int k : leavingGroups(source, 0, (int)source.atoms.size(), atom, n)) gone.insert(k);
+            }
+            for (int k = 0; k < (int)source.atoms.size(); ++k) source.atoms[k].leaving = source.atoms[k].name == link || gone.count(k);
+          }
         }
         if (!protein && o.modifiedNucleotideKeepsOp3)   // (intellifold2, chai1: a modified nucleotide keeps its OP3)
           for (auto& a : source.atoms) if (a.name == "OP3") a.leaving = false;
@@ -1395,7 +1403,47 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   std::vector<std::pair<int, int>> selfBonds;
   for (auto& span : b.modifiedSpans)
     if (span.oneToken && !span.bonds.empty()) selfBonds.push_back({span.from, span.bonds.back().order});
-  bool anyBond = !declared.empty() || !selfBonds.empty();
+  std::vector<std::pair<int, int>> backboneLinks;
+  if (o.atomizedBackboneBonds == 1 || o.atomizedBackboneBonds == 2) {
+    const bool both = o.atomizedBackboneBonds == 2;
+    auto spanOf = [&](int r) -> const ModifiedSpan* {
+      for (auto& s : b.modifiedSpans) if (s.residue == r) return &s;
+      return nullptr;
+    };
+    auto adjacentInModel = [&](int prev, int next) {
+      if (prev < 0 || next < 0 || prev >= residueCount || next >= residueCount) return false;
+      if (chainOfResidue[prev] != chainOfResidue[next]) return false;
+      auto it = o.modelResidueNumbers.find(idAsym[prev] + 1);
+      if (it != o.modelResidueNumbers.end() && it->second.at(withinChain[next]) != it->second.at(withinChain[prev]) + 1)
+        return false;
+      return true;
+    };
+    for (auto& span : b.modifiedSpans) {
+      auto slotOf = [&](const std::string& name) {
+        for (size_t k = 0; k < span.atoms.size(); ++k) if (span.atoms[k].name == name) return (int)k;
+        return -1;
+      };
+      bool nucleic = residues[span.residue].kind != "protein";
+      int nitrogen = slotOf(nucleic ? "P" : "N"), carbon = slotOf(nucleic ? "O3'" : "C");
+      auto addLink = [&](int a, int c) {
+        if (a < 0 || c < 0 || a >= tokens || c >= tokens) return;
+        backboneLinks.push_back({a, c});
+      };
+      if (!both && nitrogen >= 0 && adjacentInModel(span.residue - 1, span.residue) && spanOf(span.residue - 1) == nullptr)
+        addLink(span.from - 1, span.from + (span.oneToken ? 0 : nitrogen));
+      if (carbon >= 0 && adjacentInModel(span.residue, span.residue + 1) && (!both || spanOf(span.residue + 1) != nullptr)) {
+        const ModifiedSpan* next = spanOf(span.residue + 1);
+        int into = 0;
+        if (next) {
+          into = -1;
+          for (size_t k = 0; k < next->atoms.size(); ++k)
+            if (next->atoms[k].name == (nucleic ? "P" : "N")) { into = next->oneToken ? 0 : (int)k; break; }
+        }
+        if (into >= 0) addLink(span.from + (span.oneToken ? 0 : carbon), span.from + span.count + into);
+      }
+    }
+  }
+  bool anyBond = !declared.empty() || !selfBonds.empty() || !backboneLinks.empty();
   for (auto& g : bondedGroups) if (!g.bonds->empty()) anyBond = true;
   if (anyBond) {
     b.hasBonds = true;
@@ -1414,38 +1462,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       set(d.from, d.to, d.order);
       if (o.symmetriseBonds || d.bothWays) set(d.to, d.from, d.order);
     }
-    if (o.atomizedBackboneBonds == 1 || o.atomizedBackboneBonds == 2) {
-      for (auto& span : b.modifiedSpans) {
-        auto slotOf = [&](const std::string& name) {
-          for (size_t k = 0; k < span.atoms.size(); ++k) if (span.atoms[k].name == name) return (int)k;
-          return -1;
-        };
-        bool nucleic = residues[span.residue].kind != "protein";
-        int nitrogen = slotOf(nucleic ? "P" : "N"), carbon = slotOf(nucleic ? "O3'" : "C");
-        auto sameChain = [&](int r) { return r >= 0 && r < residueCount && chainOfResidue[r] == chainOfResidue[span.residue]; };
-        auto link = [&](int a, int c) {
-          if (a < 0 || c < 0 || a >= tokens || c >= tokens) return;
-          b.bondMatrix[(size_t)a * tokens + c] = 1; b.bondMatrix[(size_t)c * tokens + a] = 1;
-          b.bondOrderMatrix[(size_t)a * tokens + c] = 1; b.bondOrderMatrix[(size_t)c * tokens + a] = 1;
-        };
-        auto spanOf = [&](int r) -> const ModifiedSpan* {
-          for (auto& s : b.modifiedSpans) if (s.residue == r) return &s;
-          return nullptr;
-        };
-        const bool both = o.atomizedBackboneBonds == 2;
-        if (!both && nitrogen >= 0 && sameChain(span.residue - 1) && spanOf(span.residue - 1) == nullptr)
-          link(span.from - 1, span.from + (span.oneToken ? 0 : nitrogen));
-        if (carbon >= 0 && sameChain(span.residue + 1) && (!both || spanOf(span.residue + 1) != nullptr)) {
-          const ModifiedSpan* next = spanOf(span.residue + 1);
-          int into = 0;
-          if (next) {
-            into = -1;
-            for (size_t k = 0; k < next->atoms.size(); ++k)
-              if (next->atoms[k].name == (nucleic ? "P" : "N")) { into = next->oneToken ? 0 : (int)k; break; }
-          }
-          if (into >= 0) link(span.from + (span.oneToken ? 0 : carbon), span.from + span.count + into);
-        }
-      }
+    for (auto [a, c] : backboneLinks) {
+      b.bondMatrix[(size_t)a * tokens + c] = 1; b.bondMatrix[(size_t)c * tokens + a] = 1;
+      b.bondOrderMatrix[(size_t)a * tokens + c] = 1; b.bondOrderMatrix[(size_t)c * tokens + a] = 1;
     }
     b.bondMatrix[0] = 0;
     b.bondOrderMatrix[0] = 0;
@@ -1830,10 +1849,12 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   b.predDenseAtomMask = b.refMask;
   if (o.unresolvedLeavingAtoms) {
     auto groups = declaredLigandLeavingAtoms((int)chains.size(), ligands, o);
-    int base = polymerTokens;
     for (size_t k = 0; k < ligands.size(); ++k) {
-      for (int atom : groups[k]) b.predDenseAtomMask[(size_t)(base + atom) * DENSE] = 0;
-      base += (int)ligands[k].atoms.size();
+      if (freeResidue(k)) continue;
+      const int base = ligandStart[k];
+      for (int atom : groups[k])
+        if (atom >= 0 && atom < (int)ligands[k].atoms.size())
+          b.predDenseAtomMask[(size_t)(base + atom) * DENSE] = 0;
     }
   }
 
@@ -1842,9 +1863,17 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     auto restore = [&](int base, const std::vector<CompAtom>& atoms) {
       for (size_t at = 0; at < atoms.size(); ++at) writeAtomName(b.displayAtomNameChars, (base + (int)at) * DENSE, atoms[at].name, atoms[at].element, false);
     };
-    for (auto& span : b.modifiedSpans) restore(span.from, span.atoms);
-    int base = polymerTokens;
-    for (auto& l : ligands) { restore(base, l.atoms); base += (int)l.atoms.size(); }
+    for (auto& span : b.modifiedSpans) {
+      if (span.oneToken) {
+        const size_t lim = std::min(span.atoms.size(), (size_t)DENSE);
+        for (size_t at = 0; at < lim; ++at)
+          writeAtomName(b.displayAtomNameChars, span.from * DENSE + (int)at, span.atoms[at].name, span.atoms[at].element, false);
+      } else {
+        restore(span.from, span.atoms);
+      }
+    }
+    for (size_t k = 0; k < ligands.size(); ++k)
+      if (!freeResidue(k)) restore(ligandStart[k], ligands[k].atoms);
   }
 
   // a token that is not atomised takes the table's position of each atom its residue's entry names (featurise.js)

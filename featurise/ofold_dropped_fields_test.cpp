@@ -37,6 +37,11 @@ int main() {
   expectThrows(R"({"dialect":"alphafold3","constraints":"bad","sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "constraints", "constraints_str");
   expectThrows(R"({"dialect":"alphafold3","constraints":[{"pocket":{"binder":"A","contacts":[["A",1]],"maxDistance":8.0}}],"sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "constraints", "constraints_pocket");
   expectThrows(R"({"dialect":"alphafold3","userCCDPath":"/nope.cif","sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "userCCDPath", "userCCDPath");
+  // (an alignment named by a path: read as absent, the chain folded single-sequence at exit 0. An empty path asks for none)
+  assert(lf::ofold::inputFromJob(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","unpairedMsaPath":""}}]})").chains.size() == 1);
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","unpairedMsaPath":"p.a3m"}}]})", "unpairedMsaPath is not read", "unpaired_path");
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","pairedMsaPath":"p.a3m"}}]})", "pairedMsaPath is not read", "paired_path");
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"rna":{"id":"B","sequence":"ACGU","unpairedMsaPath":"r.a3m"}}]})", "unpairedMsaPath is not read", "rna_unpaired_path");
   expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","modifications":[{"ptmType":"SEP","ptmPosition":1}]}}]})", "modifies S", "mod_wrong_parent");
   expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AS","modifications":[{"ptmType":"SEP","ptmPosition":2},{"ptmType":"TPO","ptmPosition":2}]}}]})", "two modifications", "mod_dup");
 

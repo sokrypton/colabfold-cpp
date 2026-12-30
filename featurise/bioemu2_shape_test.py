@@ -17,6 +17,8 @@ CONTACT = {'contact': {'token1': ['A', 3], 'token2': ['B', 4], 'maxDistance': 8}
 NOT_READ = ("Error: BioEmu2: a job's constraints are not read"
             ' - remove them and give the contacts with --contacts')
 TWO_RESIDUES = 'Error: bondedAtomPairs[0]: A bond joins two different residues'
+NO_ENCODER = 'Error: BioEmu2 has no encoder for supplied RNA MSA'
+RNA = 'AGCUUAGCUAGC'
 
 
 def request():
@@ -59,6 +61,14 @@ class BioEmu2ShapeTest(unittest.TestCase):
         # (this set tokenBonds[t*T+t], a token bonded to itself, and the fold went on. The crosslink reader
         #  refuses the same thing, as the shared job reader does for every other family)
         self.export(dict(request(), bondedAtomPairs=[[['A', 3, 'CA'], ['A', 3, 'CB']]]), error=TWO_RESIDUES)
+
+    def test_an_alignment_on_an_rna_chain_is_refused(self):
+        # (the MSA stack walks the protein chains alone: the job folded at exit 0 as if the rows were not there)
+        def beside(**fields):
+            return dict(request(), sequences=request()['sequences'] + [{'rna': dict(id='R', sequence=RNA, **fields)}])
+        self.export(beside(unpairedMsa='>q\n' + RNA + '\n'), error=NO_ENCODER)
+        self.export(beside(unpairedMsaPath='hits.a3m'), error=NO_ENCODER)
+        self.assertEqual(self.export(beside()), self.export(beside(unpairedMsa='')))
 
     def test_a_job_without_them_is_unchanged(self):
         self.assertEqual(self.export(request()), self.export(request()))

@@ -484,7 +484,10 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
         if (!it->second.count(id)) throw std::runtime_error(std::string(cat) + " lacks " + id);
         for (size_t i = 0; i < it->second.at(id).size(); ++i)
           if (it->second.at(id)[i] == code)
-            for (const auto& [key, values] : it->second) entry[cat][key].push_back(values[i]);
+            for (const auto& [key, values] : it->second) {
+              if (i >= values.size()) throw std::runtime_error(std::string(cat) + "." + key + " has fewer rows than " + id);
+              entry[cat][key].push_back(values[i]);
+            }
       }
       // A chem_comp identity row alone does not override a complete dictionary.
       if (entry.count("chem_comp_atom")) userCcd += structuralReference(entry, code, components);
@@ -693,7 +696,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
           const size_t sourceRow = atoms.selected[atom];
           for (const auto& [col, vals] : block.at("atom_site"))
             if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0))
+            {
+              // (a single-valued item can share the category with looped columns)
+              if (sourceRow >= vals.size()) throw std::runtime_error("atom_site." + col + " has fewer rows than atom_site");
               templ["atom_site"][col].push_back(vals[sourceRow]);
+            }
           auto& sites = templ["atom_site"];
           const size_t row = emitted++;
           auto set = [&](const std::string& key, const std::string& v) { sites[key].resize(row+1, "?"); sites[key][row] = v; };
