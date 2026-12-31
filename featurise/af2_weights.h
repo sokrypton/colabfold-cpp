@@ -227,9 +227,14 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
     const std::string qsw(ipa.at("q_scalar/weights"));
     H = shapes.dims(tpw)[0];
     if (H <= 0 || H > LLONG_MAX / 3) throw std::runtime_error("invalid IPA head count H=" + std::to_string(H));
-    Pq = shapes.size(qpb) / (3 * H);
-    Pkv = shapes.size(kvpb) / (3 * H);
-    S = shapes.size(qsb) / H;
+    const long long qPointSize = shapes.size(qpb);
+    const long long kvPointSize = shapes.size(kvpb);
+    const long long qScalarSize = shapes.size(qsb);
+    if (qPointSize % (3 * H) != 0 || kvPointSize % (3 * H) != 0 || qScalarSize % H != 0)
+      throw std::runtime_error("IPA tensor size is not divisible by head count");
+    Pq = qPointSize / (3 * H);
+    Pkv = kvPointSize / (3 * H);
+    S = qScalarSize / H;
     C = shapes.dims(qsw)[0];
     if (Pq < 0 || Pkv < Pq || S < 0 || C < 0)
       throw std::runtime_error("invalid IPA tensor dimensions");
@@ -341,7 +346,7 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
         if (name.find("point_projection") != std::string_view::npos) {
           shapeOff = pushSliceFromArena(arena, dimsOff, rank - 1);
           shapeRank = rank - 1;
-          arena[shapeOff + shapeRank - 1] = 3 * arena[dimsOff + rank - 1];
+          arena[shapeOff + shapeRank - 1] = mulCheckedSv(3, arena[dimsOff + rank - 1], name);
         }
         const size_t dstStrideOff = pushRowMajor(arena, dimsOff, rank);
         const size_t srcStrideOff = pushSlice(arena, srcStride);
@@ -358,26 +363,38 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
         const size_t shapeOff = pushSlice(arena, shape);
         out.push_back({std::move(wkey), cut, shapeOff, shape.size(), 0, 0, true});
       };
+      auto requireSize = [&](long long need) {
+        long long got = 1;
+        for (long long d : *sh) got = mulCheckedSv(got, d, L.tensor);
+        if (got != need)
+          throw std::runtime_error(std::string(L.tensor) + ": expected " + std::to_string(need) + " elements, got " + std::to_string(got));
+      };
       if (leaf == "kv_point_local/bias") {
+        requireSize(h3Pkv);
         view("k_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pkv, hPkv, 1});
         view("v_point_projection/point_projection/bias", {H, 3, Pkv - Pq}, Pq, {Pkv, hPkv, 1});
       } else if (leaf == "kv_point_local/weights") {
+        requireSize(mulCheckedSv(C, h3Pkv, L.tensor));
         view("k_point_projection/point_projection/weights", {C, H, 3, Pq}, 0, {h3Pkv, Pkv, hPkv, 1});
         view("v_point_projection/point_projection/weights", {C, H, 3, Pkv - Pq}, Pq, {h3Pkv, Pkv, hPkv, 1});
       } else if (leaf == "q_point_local/bias") {
+        requireSize(h3Pq);
         view("q_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pq, hPq, 1});
       } else if (leaf == "q_point_local/weights") {
+        requireSize(mulCheckedSv(C, h3Pq, L.tensor));
         view("q_point_projection/point_projection/weights", {C, H, 3, Pq}, 0, {h3Pq, Pq, hPq, 1});
       } else if (leaf == "kv_scalar/bias") {
         if (multimer) { zeros("k_scalar_projection/bias", {H, S}); zeros("v_scalar_projection/bias", {H, S}); }
-        else { view("k_scalar_projection/bias", {H, S}, 0, {twoS, 1}); view("v_scalar_projection/bias", {H, S}, S, {twoS, 1}); }
+        else { requireSize(twoHS); view("k_scalar_projection/bias", {H, S}, 0, {twoS, 1}); view("v_scalar_projection/bias", {H, S}, S, {twoS, 1}); }
       } else if (leaf == "kv_scalar/weights") {
+        requireSize(mulCheckedSv(C, twoHS, L.tensor));
         view("k_scalar_projection/weights", {C, H, S}, 0, {twoHS, twoS, 1});
         view("v_scalar_projection/weights", {C, H, S}, S, {twoHS, twoS, 1});
       } else if (leaf == "q_scalar/bias") {
         if (multimer) zeros("q_scalar_projection/bias", {H, S});
-        else view("q_scalar_projection/bias", {H, S}, 0, {S, 1});
+        else { requireSize(hS); view("q_scalar_projection/bias", {H, S}, 0, {S, 1}); }
       } else if (leaf == "q_scalar/weights") {
+        requireSize(mulCheckedSv(C, hS, L.tensor));
         view("q_scalar_projection/weights", {C, H, S}, 0, {hS, S, 1});
       } else {
         out.push_back(makeIdentity(key, L.tensor, sh));
@@ -402,6 +419,8 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
     // same-entity, 2 * 2 + 2 chain offsets): its 65 residue-offset rows, the rest zero (alphafold3/af2/convert.py)
     if (!multimer && L.section == "embedding" && pathView == "pair_activiations/weights") {
       FastTensor t = makeIdentity(key, L.tensor, sh);
+      if (arena[parts[t.partOff].dimsOff] > 73)
+        throw std::runtime_error(std::string(L.tensor) + " has " + std::to_string(arena[parts[t.partOff].dimsOff]) + " rows; expected at most 73");
       const size_t newShapeOff = pushSliceFromArena(arena, t.shapeOff, t.shapeRank);
       arena[newShapeOff] = 73;
       t.shapeOff = newShapeOff;

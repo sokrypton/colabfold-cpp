@@ -10,6 +10,11 @@ struct AnnotatedPolicy {
 };
 inline AnnotatedPolicy annotatedPolicy(std::string model) {
   if (model == "af3") model = "alphafold3";
+  else if (model == "chai") model = "chai1";
+  else if (model == "if2" || model == "intellifold") model = "intellifold2";
+  else if (model == "openbind") model = "openbind0";
+  else if (model == "rf3") model = "rosettafold3";
+  else if (model == "mol-1") model = "mol1";
   static const std::map<std::string, AnnotatedPolicy> policies{
     {"alphafold3", {true}}, {"intellifold2", {true}},
     {"openbind0", {false, true}}, {"openfold3", {false, true}},

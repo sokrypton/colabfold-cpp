@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -176,8 +177,15 @@ struct Lock {          // one fetch of a directory at a time
   int fd;
   explicit Lock(const std::string& dir) {
     fd = open((dir + "/.fetch.lock").c_str(), O_WRONLY | O_CREAT, 0644);
-    if (fd < 0 || flock(fd, LOCK_EX) != 0) throw std::runtime_error("cannot lock " + dir);
+    if (fd < 0) throw std::runtime_error("cannot lock " + dir);
+    if (flock(fd, LOCK_EX) != 0) {
+      close(fd);
+      fd = -1;
+      throw std::runtime_error("cannot lock " + dir);
+    }
   }
+  Lock(const Lock&) = delete;
+  Lock& operator=(const Lock&) = delete;
   ~Lock() { if (fd >= 0) close(fd); }
 };
 
@@ -199,19 +207,74 @@ inline void download(const std::string& url, const std::string& path, const std:
   if (rename(part.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + part);
 }
 
+// Parse the last Content-Length header strictly; returns -1 if absent, zero, negative, overflowing, or malformed.
+inline long long parseContentLength(const std::string& headers) {
+  long long size = -1;
+  size_t pos = 0;
+  while (pos < headers.size()) {
+    size_t end = headers.find('\n', pos);
+    if (end == std::string::npos) end = headers.size();
+    size_t len = end - pos;
+    if (len > 0 && headers[pos + len - 1] == '\r') --len;
+    if (len >= 15 && strncasecmp(headers.c_str() + pos, "content-length:", 15) == 0) {
+      const std::string val = headers.substr(pos + 15, len - 15);
+      size_t i = 0;
+      while (i < val.size() && (val[i] == ' ' || val[i] == '\t')) ++i;
+      if (i < val.size() && val[i] >= '0' && val[i] <= '9') {
+        errno = 0;
+        char* tail = nullptr;
+        const long long parsed = std::strtoll(val.c_str() + i, &tail, 10);
+        if (errno == 0 && tail != val.c_str() + i && parsed > 0) {
+          size_t t = (size_t)(tail - val.c_str());
+          while (t < val.size() && (val[t] == ' ' || val[t] == '\t')) ++t;
+          size = (t == val.size()) ? parsed : -1;
+        } else {
+          size = -1;
+        }
+      } else {
+        size = -1;
+      }
+    }
+    if (end == headers.size()) break;
+    pos = end + 1;
+  }
+  return size;
+}
+
+// Extract a validated *.bin.zst basename from .source text, or "" if empty/malformed.
+inline std::string sourceBlobName(const std::string& sourceText) {
+  const std::string trimmed = trimWs(sourceText);
+  if (trimmed.empty()) return "";
+  const size_t slash = trimmed.find_last_of("/\\");
+  const std::string base = slash == std::string::npos ? trimmed : trimmed.substr(slash + 1);
+  if (base.size() <= 8 || base.compare(base.size() - 8, 8, ".bin.zst") != 0) return "";
+  if (base.find('/') != std::string::npos || base.find('\\') != std::string::npos || base.find('\0') != std::string::npos) return "";
+  return base;
+}
+
+// Split `size` bytes into up to `parts` inclusive [lo, hi] ranges without signed overflow.
+inline std::vector<std::pair<long long, long long>> computeByteRanges(long long size, int parts = 8) {
+  if (size <= 0 || parts <= 0) throw std::runtime_error("invalid download range parameters");
+  const long long step = size / parts + (size % parts != 0 ? 1 : 0);
+  std::vector<std::pair<long long, long long>> ranges;
+  long long lo = 0;
+  for (int k = 0; k < parts && lo < size; ++k) {
+    const long long hi = (size - lo > step ? lo + step : size) - 1;
+    ranges.push_back({lo, hi});
+    if (size - lo <= step) break;
+    lo += step;
+  }
+  return ranges;
+}
+
 // a file's size from its headers, after any redirect (the last Content-Length curl saw)
 inline long long remoteSize(const std::string& url) {
   if (!search::isHttpUrl(url)) throw std::runtime_error("unsupported URL scheme: " + url);
   int status = 0;
   std::string headers = search::runCapture("curl -s -f -L -I --proto =https,http --proto-redir =https,http" + search::CURL_AGENT + " --retry 3 -- " + search::shellQuote(url), status);
   if (status != 0) throw std::runtime_error("could not reach " + url);
-  long long size = -1;
-  size_t at = 0;
-  while ((at = headers.find('\n', at)) != std::string::npos) {
-    ++at;
-    if (headers.size() - at > 15 && strncasecmp(headers.c_str() + at, "content-length:", 15) == 0) size = atoll(headers.c_str() + at + 15);
-  }
-  if (size < 0) throw std::runtime_error(url + " gave no Content-Length");
+  const long long size = parseContentLength(headers);
+  if (size <= 0) throw std::runtime_error(url + " gave no valid Content-Length");
   return size;
 }
 
@@ -435,9 +498,11 @@ inline std::string blob(const std::string& root, const std::string& name) {
   // and was deleted as "stale". It stays, and the loader still selects ours by .source (findBlob).
   std::vector<std::string> stale = {path, companion};
   if (exists(source)) {
-    std::string previous = trimWs(readFile(source));
-    previous = dest + "/" + previous.substr(previous.rfind('/') + 1);
-    if (previous != path) stale.push_back(previous);
+    const std::string prevBase = sourceBlobName(readFile(source));
+    if (!prevBase.empty()) {
+      const std::string previous = dest + "/" + prevBase;
+      if (previous != path) stale.push_back(previous);
+    }
   }
   for (const std::string& old : stale) {
     if (old.empty() || !exists(old)) continue;
@@ -456,13 +521,12 @@ inline std::string blob(const std::string& root, const std::string& name) {
     if (lockFd >= 0) { flock(lockFd, LOCK_UN); close(lockFd); }
     std::remove(old.c_str());
   }
-  long long size = remoteSize(url);
-  const int parts = 8;
-  long long step = (size + parts - 1) / parts;
+  const long long size = remoteSize(url);
+  const auto ranges = computeByteRanges(size, 8);
   std::vector<std::function<void()>> jobs;
-  int count = 0;
-  for (int k = 0; k < parts && k * step < size; ++k, ++count) {
-    long long lo = k * step, hi = std::min(size, (k + 1) * step) - 1;
+  const int count = (int)ranges.size();
+  for (int k = 0; k < count; ++k) {
+    const long long lo = ranges[k].first, hi = ranges[k].second;
     std::string piece = path + ".part" + std::to_string(k);
     jobs.push_back([=] {
       download(url, piece, std::to_string(lo) + "-" + std::to_string(hi));
@@ -472,28 +536,48 @@ inline std::string blob(const std::string& root, const std::string& name) {
   std::string base = path.substr(path.rfind('/') + 1);
   inParallel(jobs, [&](size_t done) { printf("  %s: %s (%zu/%d)\n", name.c_str(), base.c_str(), done, count); fflush(stdout); });
   {
+    struct FileGuard {
+      FILE* f = nullptr;
+      explicit FileGuard(FILE* fp) : f(fp) {}
+      FileGuard(const FileGuard&) = delete;
+      FileGuard& operator=(const FileGuard&) = delete;
+      ~FileGuard() { if (f) std::fclose(f); }
+      void closeOrThrow(const std::string& p) {
+        FILE* tmp = f;
+        f = nullptr;
+        if (tmp && std::fclose(tmp) != 0) throw std::runtime_error("cannot write " + p);
+      }
+    };
     std::string joined = path + ".part";
-    FILE* out = fopen(joined.c_str(), "wb");
-    if (!out) throw std::runtime_error("cannot write " + joined);
-    std::vector<char> buf(1 << 24);
-    for (int k = 0; k < count; ++k) {
-      std::string piece = path + ".part" + std::to_string(k);
-      FILE* in = fopen(piece.c_str(), "rb");
-      if (!in) throw std::runtime_error("cannot read " + piece);
-      for (size_t n; (n = fread(buf.data(), 1, buf.size(), in)) > 0;) fwrite(buf.data(), 1, n, out);
-      fclose(in);
-      std::remove(piece.c_str());
+    {
+      FileGuard out(fopen(joined.c_str(), "wb"));
+      if (!out.f) throw std::runtime_error("cannot write " + joined);
+      std::vector<char> buf(1 << 24);
+      for (int k = 0; k < count; ++k) {
+        std::string piece = path + ".part" + std::to_string(k);
+        {
+          FileGuard in(fopen(piece.c_str(), "rb"));
+          if (!in.f) throw std::runtime_error("cannot read " + piece);
+          for (size_t n; (n = fread(buf.data(), 1, buf.size(), in.f)) > 0;) {
+            if (fwrite(buf.data(), 1, n, out.f) != n) throw std::runtime_error("cannot write " + joined);
+          }
+          if (ferror(in.f)) throw std::runtime_error("cannot read " + piece);
+        }
+        std::remove(piece.c_str());
+      }
+      out.closeOrThrow(joined);
     }
-    fclose(out);
     if (fileSize(joined) != size) throw std::runtime_error(url + ": " + std::to_string(fileSize(joined)) + " bytes, not " + std::to_string(size));
     if (rename(joined.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + joined);
     if (!companion.empty()) {
       download(AF3_ANY_MODEL + AF3_ANY_MODEL_REVISION + "/" + entry->companion, companion + ".part");
       if (rename((companion + ".part").c_str(), companion.c_str()) != 0) throw std::runtime_error("cannot rename " + companion + ".part");
     }
-    FILE* f = fopen(source.c_str(), "wb");
-    if (!f) throw std::runtime_error("cannot write " + source);
-    fwrite(identity.data(), 1, identity.size(), f); fclose(f);
+    FileGuard f(fopen(source.c_str(), "wb"));
+    if (!f.f) throw std::runtime_error("cannot write " + source);
+    if (!identity.empty() && fwrite(identity.data(), 1, identity.size(), f.f) != identity.size())
+      throw std::runtime_error("cannot write " + source);
+    f.closeOrThrow(source);
   }
   printf("%s -> %s\n", name.c_str(), dest.c_str()); fflush(stdout);
   return dest;

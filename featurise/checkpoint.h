@@ -4,6 +4,9 @@
 
 #include <cstdlib>
 #include <dirent.h>
+#ifdef _WIN32
+#include <filesystem>
+#endif
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -26,7 +29,8 @@ inline std::string checkpointPath(const std::string& dir) {
     std::ifstream src(dir + "/.source");
     std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
     while (!url.empty() && (url.back() == '\n' || url.back() == '\r' || url.back() == ' ')) url.pop_back();
-    const std::string named = url.substr(url.rfind('/') + 1);
+    const size_t slash = url.find_last_of("/\\");
+    const std::string named = slash == std::string::npos ? url : url.substr(slash + 1);
     for (const std::string& n : found) if (n == named) { found = {n}; break; }
   }
   if (found.size() != 1)
@@ -39,10 +43,17 @@ inline std::string checkpointPath(const std::string& dir) {
 // selected file, a symlink's target included
 inline std::string checkpointName(const std::string& dir) {
   const std::string selected = checkpointPath(dir);
+#ifdef _WIN32
+  std::error_code ec;
+  const auto canon = std::filesystem::weakly_canonical(std::filesystem::path(selected), ec);
+  const std::string path = (!ec && !canon.empty()) ? canon.string() : selected;
+#else
   char* real = realpath(selected.c_str(), nullptr);
   const std::string path = real ? real : selected;
   free(real);
-  std::string base = path.substr(path.rfind('/') + 1);
+#endif
+  const size_t slash = path.find_last_of("/\\");
+  std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
   if (base.size() <= 8 || base.compare(base.size() - 8, 8, ".bin.zst"))
     throw std::runtime_error(path + ": a selected checkpoint must end in .bin.zst");
   base.resize(base.size() - 8);

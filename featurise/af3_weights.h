@@ -446,8 +446,9 @@ struct Walk {
   void ones(const std::string& p, long long n) { ones2(p, {}, n); }
   // a per-block LayerNorm scale folded into its projection, one block's [C, H]: proj[c, h] * scale[c]
   void fold2(const std::string& p, long long C, long long H, const std::string& scale, long long sOff, const std::string& proj, long long pOff) {
+    const long long ch = mulChecked(C, H, p);
     LineBuf lb;
-    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(C * H);
+    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(ch);
     lb.put(" x 2 ", 5); lb.putLL(C); lb.put(' '); lb.putLL(H);
     lb.put(" 0 ", 3); lb.putLL(H); lb.put(" 1 ", 3);
     lb.put(scale); lb.put(' '); lb.putLL(sOff); lb.put(" 1 0 ", 5);
@@ -457,12 +458,15 @@ struct Walk {
   // ...and B blocks of it packed [C, B, H]
   void fold3(const std::string& p, long long C, long long B, long long H, const std::string& scale, long long sOff, const std::string& proj,
              long long pOff) {
+    const long long bh = mulChecked(B, H, p);
+    const long long ch = mulChecked(C, H, p);
+    const long long cbh = mulChecked(C, bh, p);
     LineBuf lb;
-    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(C * B * H);
+    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(cbh);
     lb.put(" x 3 ", 5); lb.putLL(C); lb.put(' '); lb.putLL(B); lb.put(' '); lb.putLL(H);
-    lb.put(" 0 ", 3); lb.putLL(B * H); lb.put(' '); lb.putLL(H); lb.put(" 1 ", 3);
+    lb.put(" 0 ", 3); lb.putLL(bh); lb.put(' '); lb.putLL(H); lb.put(" 1 ", 3);
     lb.put(scale); lb.put(' '); lb.putLL(sOff); lb.put(" 1 ", 3); lb.putLL(C); lb.put(" 0 ", 3);
-    lb.put(proj); lb.put(' '); lb.putLL(pOff); lb.put(' '); lb.putLL(H); lb.put(' '); lb.putLL(C * H); lb.put(" 1", 2);
+    lb.put(proj); lb.put(' '); lb.putLL(pOff); lb.put(' '); lb.putLL(H); lb.put(' '); lb.putLL(ch); lb.put(" 1", 2);
     lb.finish(lines);
   }
   void raw(const std::string& line) { lines.push_back(line); }
@@ -920,6 +924,8 @@ inline void affinityModuleWeights(Walk& w, const std::string& p, const std::stri
   };
   const auto& ln = w.dims(stack + "/triangle_multiplication_outgoing/left_norm_input/scale");
   const auto& in1 = w.dims(scope + "/s_to_z_prod_in1/weights");
+  if (ln.size() < 2 || in1.size() < 2)
+    throw std::runtime_error(p + ": affinity weight has rank < 2");
   const long long blocks = ln[0];
   w.numInt2(p, ".pairChannels", ln[1]);
   if (in1[1] != ln[1]) throw std::runtime_error(p + ": s_to_z must project single onto the pair width");
@@ -1076,8 +1082,7 @@ inline void trunkWeights(Walk& w, const Dialect& d, bool& dialectWritten) {
         emitPairformerBlockWeights(w, bp, i, PAIRMIXER, mxc);
       }
     }
-    const auto& in = w.dims(EVO + "/trunk_pair_in/weights");
-    w.numInt2("trunk.trunkPairChannels", {}, in[1]);
+    w.numInt2("trunk.trunkPairChannels", {}, w.dim(EVO + "/trunk_pair_in/weights", 1));
     w.whole2("trunk.trunkPairIn", {}, EVO + "/trunk_pair_in/weights");
     w.whole2("trunk.trunkPairOut", {}, EVO + "/trunk_pair_out/weights");
   }
@@ -1251,8 +1256,14 @@ inline PairNorm atomPairNorm(const Walk& w, const std::string& stackRoot, bool p
   if (perBlock) {
     n.C = w.dims(n.scaleName).back();
     const long long b0 = w.dims(n.projName)[0];
-    if (n.C <= 0 || b0 <= 0) throw std::runtime_error("invalid atomPairNorm dimensions");
-    n.H = w.size(n.projName) / b0 / n.C;
+    if (n.C <= 0 || b0 != n.blocks) throw std::runtime_error("invalid atomPairNorm dimensions");
+    const long long bc = mulChecked(n.blocks, n.C, n.scaleName);
+    if (w.size(n.scaleName) != bc)
+      throw std::runtime_error(n.scaleName + " size does not match atomPairNorm blocks * C");
+    const long long projSize = w.size(n.projName);
+    if (projSize % bc != 0)
+      throw std::runtime_error(n.projName + " size is not divisible by atomPairNorm blocks * C");
+    n.H = projSize / bc;
   }
   return n;
 }
@@ -1271,11 +1282,12 @@ inline void pairNormScales(Walk& w, const std::string& p, const PairNorm& n) {
   }
 }
 inline void pairNormProjections(Walk& w, const std::string& p, const PairNorm& n) {
+  const long long ch = n.perBlock ? mulChecked(n.C, n.H, n.projName) : 0;
   std::string q; q.reserve(p.size() + 12); q.assign(p); q.push_back('.');
   const size_t base = q.size();
-  for (int b = 0; b < n.blocks; ++b) {
+  for (long long b = 0; b < n.blocks; ++b) {
     q.resize(base); appendLL(q, b);
-    if (n.perBlock) w.fold2(q, n.C, n.H, n.scaleName, b * n.C, n.projName, b * n.C * n.H); else w.whole(q, n.projName);
+    if (n.perBlock) w.fold2(q, n.C, n.H, n.scaleName, mulChecked(b, n.C, n.scaleName), n.projName, mulChecked(b, ch, n.projName)); else w.whole(q, n.projName);
   }
 }
 
@@ -1305,7 +1317,7 @@ inline void atomBlockWith(Walk& w, const std::string& p, const std::string& root
     key.assign(root.data(), rootLen); key.append("q_projection/weights");
     const auto& q = w.dims(key);
     long long n = 1;
-    for (size_t k = 1; k < q.size(); ++k) n *= q[k];
+    for (size_t k = 1; k < q.size(); ++k) n = mulChecked(n, q[k], key);
     w.zeros2(p, ".gatingQuery", n);
   } else at("gatingQuery", "gating_query/weights");
   maybe("queryLayerNormScale", "query_layer_norm/scale"); maybe("queryLayerNormOffset", "query_layer_norm/offset");
@@ -1463,14 +1475,22 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   w.flag2(t, ".chaiAdaLn", chai);
   const std::string scaleName = TX + "/" + sn + "/" + sn + "/pair_input_layer_norm/scale";
   const long long foldChannels = perBlockPair ? w.dim(scaleName, 2) : 0;
+  long long foldB = 0, foldH = 0, foldBC = 0, foldBCH = 0;
+  if (perBlockPair) {
+    foldB = w.dim(scaleName, 1);
+    foldH = projShape[3];
+    if (w.dim(scaleName, 0) < superBlocks || projShape[1] != foldB || projShape[2] != foldChannels)
+      throw std::runtime_error(projectionName + " and " + scaleName + " have mismatched per-block pair shapes");
+    foldBC = mulChecked(foldB, foldChannels, scaleName);
+    foldBCH = mulChecked(foldBC, foldH, projectionName);
+    if (w.size(scaleName) < mulChecked(superBlocks, foldBC, scaleName) ||
+        w.size(projectionName) < mulChecked(superBlocks, foldBCH, projectionName))
+      throw std::runtime_error(projectionName + " or " + scaleName + " is too small for diffusion super-blocks");
+  }
   if (perBlockPair) w.ones2(t, ".pairInputLayerNormScale", foldChannels);
   else w.whole2(t, ".pairInputLayerNormScale", TX + "/pair_input_layer_norm/scale");
   long long chaiGatingN = 1;
-  if (chai) for (size_t k = 2; k < q.size(); ++k) chaiGatingN *= q[k];
-  const long long foldB = perBlockPair ? w.dim(scaleName, 1) : 0;
-  const long long foldBC = perBlockPair ? mulCheckedSv(foldB, foldChannels, scaleName) : 0;
-  const long long foldH = perBlockPair ? projShape[3] : 0;
-  const long long foldBCH = perBlockPair ? mulCheckedSv(foldBC, foldH, projectionName) : 0;
+  if (chai) for (size_t k = 2; k < q.size(); ++k) chaiGatingN = mulChecked(chaiGatingN, q[k], tx + "q_projection/weights");
   std::string g; g.reserve(t.size() + 24); g.assign(t); g.append(".superBlocks.");
   const size_t gBase = g.size();
   std::string bp; bp.reserve(t.size() + 40);
