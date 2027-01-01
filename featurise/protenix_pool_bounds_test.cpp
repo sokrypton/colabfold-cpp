@@ -32,6 +32,21 @@ bool throwsRuntime(const std::function<void()>& fn) {
   }
 }
 
+// The type alone does not separate this header's guards. applyProtenixMsa refuses a negative
+// b.tokens and then casts it to size_t (protenix_pool.h:1897), so with that guard deleted
+// (size_t)(-1) is SIZE_MAX and the parallel-array guard below it answers with the same
+// std::runtime_error -- the negative-token case passed with the guard removed entirely.
+bool throwsRuntimeSaying(const std::function<void()>& fn, const char* needle) {
+  try {
+    fn();
+    return false;
+  } catch (const std::runtime_error& e) {
+    const bool ok = std::string(e.what()).find(needle) != std::string::npos;
+    if (!ok) std::cerr << "  wrong refusal: " << e.what() << " (wanted: " << needle << ")\n";
+    return ok;
+  }
+}
+
 lf::Batch makeProteinBatch(int T) {
   lf::Batch b;
   b.tokens = T;
@@ -124,7 +139,8 @@ int main() {
   {
     Batch bNeg = makeProteinBatch(6);
     bNeg.tokens = -1;
-    require(throwsRuntime([&] { (void)applyProtenixMsa(bNeg, protChains); }),
+    require(throwsRuntimeSaying([&] { (void)applyProtenixMsa(bNeg, protChains); },
+                                "negative batch token count"),
             "applyProtenixMsa rejects negative tokens");
 
     Batch bShortMask = makeProteinBatch(6);

@@ -33,6 +33,23 @@ bool throwsRuntime(const std::function<void()>& fn) {
   }
 }
 
+// Matching the TYPE alone cannot tell this header's guards apart. validateRf3Msa casts rows and
+// width to size_t immediately after refusing negatives (rf3_pool.h:2238), so with the negative
+// guard deleted (size_t)(-1) is SIZE_MAX and the overflow guard on the next line answers with the
+// same std::runtime_error -- the three cases below passed with that guard removed entirely.
+// Substring, not the whole sentence: the same subject arrives under both the rf3Join and
+// rf3JoinByTaxId context prefixes.
+bool throwsRuntimeSaying(const std::function<void()>& fn, const char* needle) {
+  try {
+    fn();
+    return false;
+  } catch (const std::runtime_error& e) {
+    const bool ok = std::string(e.what()).find(needle) != std::string::npos;
+    if (!ok) std::cerr << "  wrong refusal: " << e.what() << " (wanted: " << needle << ")\n";
+    return ok;
+  }
+}
+
 lf::Rf3Msa makeValidMsa(int rows, int width, const std::vector<std::string>& tax) {
   lf::Rf3Msa m;
   m.rows = rows;
@@ -74,12 +91,15 @@ int main() {
 
     Rf3Msa negRows = good;
     negRows.rows = -1;
-    require(throwsRuntime([&] { (void)rf3Join(negRows, good); }), "rf3Join rejects negative rows");
-    require(throwsRuntime([&] { (void)rf3JoinByTaxId({negRows, good}); }), "rf3JoinByTaxId rejects negative rows");
+    require(throwsRuntimeSaying([&] { (void)rf3Join(negRows, good); }, "negative Rf3Msa dimensions"),
+            "rf3Join rejects negative rows");
+    require(throwsRuntimeSaying([&] { (void)rf3JoinByTaxId({negRows, good}); }, "negative Rf3Msa dimensions"),
+            "rf3JoinByTaxId rejects negative rows");
 
     Rf3Msa negWidth = good;
     negWidth.width = -1;
-    require(throwsRuntime([&] { (void)rf3Join(good, negWidth); }), "rf3Join rejects negative width");
+    require(throwsRuntimeSaying([&] { (void)rf3Join(good, negWidth); }, "negative Rf3Msa dimensions"),
+            "rf3Join rejects negative width");
 
     Rf3Msa shortMsa = good;
     shortMsa.msa.pop_back();
