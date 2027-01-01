@@ -440,7 +440,7 @@ inline Input inputFromJob(const std::string& text) {
         throw std::runtime_error("OFold: proteinContext is not supported");
       // (an alignment named by a path, which job.h reads from beside the job: read as absent here, the chain folded
       //  from its sequence alone and nothing said so - a path to no file passed too. An empty path asks for none, as there)
-      for (const std::string field : {std::string("unpairedMsa"), std::string("pairedMsa")})
+      for (const std::string& field : {std::string("unpairedMsa"), std::string("pairedMsa")})
         if (const Json* path = body.get(field + "Path"); !Json::absent(path)) {
           if (!path->isString()) throw std::runtime_error("OFold: " + field + "Path must be a string");
           if (!trimWs(path->s).empty())
