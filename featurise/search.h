@@ -9,6 +9,7 @@
 #pragma once
 #include "feat_parts.h"
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <climits>
@@ -34,10 +35,25 @@
 
 namespace lf::search {
 
+inline bool isHttpUrl(const std::string& url) {
+  auto startsCi = [&](const char* pfx) {
+    const size_t n = std::strlen(pfx);
+    if (url.size() <= n) return false;
+    for (size_t i = 0; i < n; ++i)
+      if (std::tolower((unsigned char)url[i]) != (unsigned char)pfx[i]) return false;
+    return true;
+  };
+  const size_t schemeLen = startsCi("https://") ? 8 : (startsCi("http://") ? 7 : 0);
+  if (schemeLen == 0) return false;
+  if (url[schemeLen] == '/' || url[schemeLen] == '?' || url[schemeLen] == '#') return false;
+  for (unsigned char c : url) if (c <= 0x20 || c == 0x7f) return false;
+  return true;
+}
+
 // the MMseqs2 server: a command's --msa-server=<url> (set once, at startup, before any search), else ColabFold's
 inline std::string& msaServer() { static std::string url; return url; }
 inline void setMsaServer(const std::string& url) {
-  if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0)
+  if (!isHttpUrl(url) || url.find('?') != std::string::npos || url.find('#') != std::string::npos)
     throw std::runtime_error("--msa-server= takes an http:// or https:// URL, not '" + url + "'");
   msaServer() = url;
 }
@@ -88,19 +104,6 @@ LF_PART_FN(3) std::string runCapture(const std::string& command, int& status, si
 
 struct Response { int status = 0; std::string body; };
 
-inline bool isHttpUrl(const std::string& url) {
-  auto startsCi = [&](const char* pfx) {
-    const size_t n = std::strlen(pfx);
-    if (url.size() <= n) return false;
-    for (size_t i = 0; i < n; ++i)
-      if (std::tolower((unsigned char)url[i]) != (unsigned char)pfx[i]) return false;
-    return true;
-  };
-  if (!startsCi("https://") && !startsCi("http://")) return false;
-  for (unsigned char c : url) if (c <= 0x20 || c == 0x7f) return false;
-  return true;
-}
-
 // one HTTP request through curl: the body, and the status it came back with (0 when it never connected, or when curl
 // did not finish: a truncated body is not a body). No overall time cap: a long chain's result is ~100 MB and the server
 // sends it slowly enough that a 600 s cap cut bacillaene's chain 5 short twice (2026-10-13); a stall (under 1 KB/s for
@@ -135,22 +138,38 @@ LF_PART_FN(5) Response httpOnce(const std::string& url, const std::vector<std::p
 ;
 #endif
 
-// request(): five attempts, retrying 429 and 5xx (and a connection that failed) with 0.5, 1, 2, 4, 8 s between
-LF_PART_FN(5) std::string request(const std::string& url, const std::vector<std::pair<std::string, std::string>>* form, const std::string& label)
-#if LF_PART_HAS(5)
-{
+namespace search_detail {
+
+inline bool isRetryableHttpStatus(int status) noexcept {
+  return status == 0 || status == 408 || status == 429 || (status >= 500 && status < 600);
+}
+
+template <typename FetchFn, typename SleepFn>
+inline std::string requestImpl(const std::string& url, const std::string& label, FetchFn&& fetch, SleepFn&& sleepMs) {
   std::string last;
   for (int attempt = 0; attempt < 5; ++attempt) {
-    Response r = httpOnce(url, form);
+    Response r = fetch();
     if (r.status >= 200 && r.status < 300) return r.body;
-    if (r.status != 0 && r.status != 429 && r.status != 500 && r.status != 502 && r.status != 503 && r.status != 504) {
+    if (!isRetryableHttpStatus(r.status)) {
       last = label + " failed: HTTP " + std::to_string(r.status);
       break;
     }
     last = r.status == 0 ? label + " failed: could not reach " + url : label + " failed: HTTP " + std::to_string(r.status);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500 << attempt));
+    if (attempt + 1 < 5) sleepMs(500 << attempt);
   }
   throw std::runtime_error(last.empty() ? label + " failed" : last);
+}
+
+}  // namespace search_detail
+
+// request(): five attempts, retrying 408, 429, and 5xx (and a connection that failed) with 0.5, 1, 2, 4 s between
+LF_PART_FN(5) std::string request(const std::string& url, const std::vector<std::pair<std::string, std::string>>* form, const std::string& label)
+#if LF_PART_HAS(5)
+{
+  return search_detail::requestImpl(
+      url, label,
+      [&] { return httpOnce(url, form); },
+      [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
 }
 #else
 ;
@@ -162,18 +181,30 @@ LF_PART_FN(5) std::string gunzip(const std::string& bytes)
   char tmpl[] = "/tmp/localfold-gz-XXXXXX";
   int fd = mkstemp(tmpl);
   if (fd < 0) throw std::runtime_error("cannot make a temporary file");
-  if (write(fd, bytes.data(), bytes.size()) != (ssize_t)bytes.size()) { close(fd); std::remove(tmpl); throw std::runtime_error("short write"); }
-  close(fd);
+  struct TempFdGuard {
+    int fd = -1;
+    const char* path = nullptr;
+    ~TempFdGuard() {
+      if (fd >= 0) close(fd);
+      if (path) std::remove(path);
+    }
+  } guard{fd, tmpl};
+  size_t written = 0;
+  while (written < bytes.size()) {
+    const ssize_t w = write(guard.fd, bytes.data() + written, bytes.size() - written);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("short write");
+    }
+    if (w == 0) throw std::runtime_error("short write");
+    written += (size_t)w;
+  }
+  const int closeRc = close(guard.fd);
+  guard.fd = -1;
+  if (closeRc != 0) throw std::runtime_error("short write");
   int status = 0;
   constexpr size_t MAX_DECOMPRESSED_BYTES = (size_t)1ULL << 30;
-  std::string out;
-  try {
-    out = runCapture("gzip -dc < " + shellQuote(tmpl), status, MAX_DECOMPRESSED_BYTES);
-  } catch (...) {
-    std::remove(tmpl);
-    throw;
-  }
-  std::remove(tmpl);
+  std::string out = runCapture("gzip -dc < " + shellQuote(tmpl), status, MAX_DECOMPRESSED_BYTES);
   if (status != 0) throw std::runtime_error("the MMseqs2 result did not decompress");
   return out;
 }
@@ -303,6 +334,7 @@ inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::
       path = {pathBuf, prefix.size() + 1 + name.size()};
     }
     const std::string_view size8 = search_detail::trimWsView(fieldView(offset + 124, 12));
+    if (size8.empty()) throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
     uint64_t size = 0;
     for (char c : size8) {
       if (c < '0' || c > '7') throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
@@ -490,15 +522,35 @@ inline std::string normalizedSequence(const std::string& s) {
   return v;
 }
 
-// runMmseqs2Job / generateMmseqs2Msa's loop: submit, wait while the server is busy, download, decompress
-LF_PART_FN(3) std::string runJob(const std::string& query, const std::string& endpoint, const std::string& mode,
-                          const std::function<void(const std::string&)>& say)
-#if LF_PART_HAS(3)
-{
-  std::string base = apiUrl();
-  std::vector<std::pair<std::string, std::string>> form = {{"q", query}, {"mode", mode}};
-  std::mt19937 rng(std::random_device{}());
-  auto pause = [&]() { std::this_thread::sleep_for(std::chrono::milliseconds(5000 + (int)(rng() % 5000))); };
+struct Searched { std::string a3m; Hits hits; };
+
+namespace search_detail {
+
+inline constexpr int MAX_SUBMIT_RETRIES = 60;
+inline constexpr int MAX_POLL_WAIT_RETRIES = 60;
+// 0 = keep waiting while the server reports PENDING/RUNNING (matching the existing client and JS);
+// callers may pass a positive limit to runJobWith() to cap total status polls.
+inline constexpr int MAX_POLL_ATTEMPTS = 0;
+
+inline bool isSafeTicket(std::string_view sv) noexcept {
+  if (sv.empty() || sv.size() > 256 || sv == "." || sv == "..") return false;
+  for (unsigned char c : sv) {
+    if (!isAsciiAlnum(c) && c != '-' && c != '_' && c != '.') return false;
+  }
+  return true;
+}
+
+template <class RequestFn, class PauseFn, class DecompressFn>
+inline std::string runJobWith(const std::string& base, const std::string& query, const std::string& endpoint,
+                              const std::string& mode, const std::function<void(const std::string&)>& say,
+                              RequestFn&& doRequest, PauseFn&& doPause, DecompressFn&& doDecompress,
+                              int maxSubmitRetries = MAX_SUBMIT_RETRIES,
+                              int maxWaitRetries = MAX_POLL_WAIT_RETRIES,
+                              int maxPollAttempts = MAX_POLL_ATTEMPTS) {
+  auto report = [&](const std::string& msg) { if (say) say(msg); };
+  using Form = std::vector<std::pair<std::string, std::string>>;
+  Form form = {{"q", query}, {"mode", mode}};
+  const Form* noForm = nullptr;
   auto parseTicket = [](const std::string& body, std::string& id) {
     Json j = parseJson(body);
     const Json* s = j.get("status");
@@ -507,45 +559,116 @@ LF_PART_FN(3) std::string runJob(const std::string& query, const std::string& en
     return s && s->isString() ? upper(s->s) : std::string("ERROR");
   };
   std::string ticket, status = "UNKNOWN";
+  int submitWaitRetries = 0;
   while (ticket.empty()) {
-    say("submitting");
-    status = parseTicket(request(base + "ticket/" + endpoint, &form, "MMseqs2 submission"), ticket);
-    if (status == "UNKNOWN" || status == "RATELIMIT") { ticket.clear(); say("retrying (" + status + ")"); pause(); continue; }
+    report("submitting");
+    status = parseTicket(doRequest(base + "ticket/" + endpoint, &form, "MMseqs2 submission"), ticket);
+    if (status == "UNKNOWN" || status == "RATELIMIT") {
+      ticket.clear();
+      if (++submitWaitRetries > maxSubmitRetries)
+        throw std::runtime_error("MMseqs2 submission exceeded " + std::to_string(maxSubmitRetries) + " retries (" + status + ")");
+      report("retrying (" + status + ")");
+      doPause();
+      continue;
+    }
     if (status == "ERROR") throw std::runtime_error("MMseqs2 rejected the sequence or is temporarily unavailable");
     if (status == "MAINTENANCE") throw std::runtime_error("The MMseqs2 API is undergoing maintenance; try again later");
     if (ticket.empty()) throw std::runtime_error("MMseqs2 returned " + status + " without a ticket");
+    if (!isSafeTicket(ticket)) throw std::runtime_error("MMseqs2 returned an invalid ticket id");
   }
+  int pollAttempts = 0;
+  int pollWaitRetries = 0;
   while (status == "UNKNOWN" || status == "PENDING" || status == "RUNNING" || status == "RATELIMIT") {
-    say(status == "RUNNING" ? "running" : "queued");
-    pause();
+    if (status == "UNKNOWN" || status == "RATELIMIT") {
+      if (++pollWaitRetries > maxWaitRetries)
+        throw std::runtime_error(
+            "MMseqs2 status polling exceeded " + std::to_string(maxWaitRetries) +
+            " consecutive " + status + " retries for ticket " + ticket + "; check " +
+            base + "ticket/" + ticket + " before resubmitting");
+    } else {
+      pollWaitRetries = 0;
+    }
+    if (maxPollAttempts > 0 && ++pollAttempts > maxPollAttempts)
+      throw std::runtime_error(
+          "MMseqs2 status polling exceeded " + std::to_string(maxPollAttempts) +
+          " attempts for ticket " + ticket + "; check " + base + "ticket/" + ticket +
+          " or download " + base + "result/download/" + ticket + " once complete without resubmitting");
+    report(status == "RUNNING" ? "running" : "queued");
+    doPause();
     std::string ignored;
-    status = parseTicket(request(base + "ticket/" + ticket, nullptr, "MMseqs2 status"), ignored);
+    status = parseTicket(doRequest(base + "ticket/" + ticket, noForm, "MMseqs2 status"), ignored);
   }
   if (status != "COMPLETE") throw std::runtime_error("MMseqs2 search ended with status " + status);
-  say("downloading");
-  return gunzip(request(base + "result/download/" + ticket, nullptr, "MMseqs2 result download"));
+  report("downloading");
+  return doDecompress(doRequest(base + "result/download/" + ticket, noForm, "MMseqs2 result download"));
+}
+
+inline Searched assembleSearchOne(const std::string& sequence, const std::string& tarBytes) {
+  auto files = readTarFiles(tarBytes);
+  const std::string* uniref = findFile(files, "uniref.a3m");
+  if (!uniref) throw std::runtime_error("MMseqs2 result is missing uniref.a3m");
+  const std::string* env = findFile(files, "bfd.mgnify30.metaeuk30.smag30.a3m");
+  if (!env) throw std::runtime_error("MMseqs2 result is missing the environmental A3M");
+  const std::string uBlock = queryBlock(*uniref, 101);
+  const std::string eBlock = queryBlock(*env, 101);
+  const A3m uParsed = parseA3m(uBlock);
+  if (uParsed.sequences.empty() || uParsed.sequences[0] != sequence)
+    throw std::runtime_error("MMseqs2 returned an A3M for a different query sequence");
+  const A3m eParsed = parseA3m(eBlock);
+  if (eParsed.sequences.empty() || eParsed.sequences[0] != sequence)
+    throw std::runtime_error("MMseqs2 returned an environmental A3M for a different query sequence");
+  Searched s;
+  s.a3m = uBlock + "\n" + eBlock + "\n";
+  s.hits = extractTemplateHits(files);
+  return s;
+}
+
+inline std::vector<std::string> assembleSearchPaired(const std::vector<std::string>& normalizedUnique,
+                                                     const std::string& tarBytes) {
+  auto files = readTarFiles(tarBytes);
+  const std::string* pair = findFile(files, "pair.a3m");
+  if (!pair) throw std::runtime_error("MMseqs2 pairing result is missing pair.a3m");
+  std::vector<std::string> out;
+  out.reserve(normalizedUnique.size());
+  size_t depth = 0;
+  for (size_t i = 0; i < normalizedUnique.size(); ++i) {
+    out.push_back(queryBlock(*pair, 101 + (int)i) + "\n");
+    A3m a = parseA3m(out.back());
+    if (a.sequences.empty() || a.sequences[0] != normalizedUnique[i])
+      throw std::runtime_error("MMseqs2 returned a paired A3M for a different query sequence");
+    if (i == 0) depth = a.sequences.size();
+    else if (a.sequences.size() != depth)
+      throw std::runtime_error("MMseqs2 paired A3Ms do not have aligned row counts");
+  }
+  return out;
+}
+
+}  // namespace search_detail
+
+// runMmseqs2Job / generateMmseqs2Msa's loop: submit, wait while the server is busy, download, decompress
+LF_PART_FN(3) std::string runJob(const std::string& query, const std::string& endpoint, const std::string& mode,
+                          const std::function<void(const std::string&)>& say)
+#if LF_PART_HAS(3)
+{
+  std::mt19937 rng(std::random_device{}());
+  return search_detail::runJobWith(
+      apiUrl(), query, endpoint, mode, say,
+      [](const std::string& url, const std::vector<std::pair<std::string, std::string>>* form, const std::string& label) {
+        return request(url, form, label);
+      },
+      [&]() { std::this_thread::sleep_for(std::chrono::milliseconds(5000 + (int)(rng() % 5000))); },
+      [](const std::string& bytes) { return gunzip(bytes); });
 }
 #else
 ;
 #endif
-
-struct Searched { std::string a3m; Hits hits; };
 
 // generateMmseqs2Msa: one chain - UniRef's block and the environmental one, each opening with its own query
 LF_PART_FN(3) Searched searchOne(const std::string& sequenceValue, const std::function<void(const std::string&)>& say)
 #if LF_PART_HAS(3)
 {
   std::string sequence = normalizedSequence(sequenceValue);
-  auto files = readTarFiles(runJob(">101\n" + sequence + "\n", "msa", "env", say));
-  const std::string* uniref = findFile(files, "uniref.a3m");
-  if (!uniref) throw std::runtime_error("MMseqs2 result is missing uniref.a3m");
-  const std::string* env = findFile(files, "bfd.mgnify30.metaeuk30.smag30.a3m");
-  if (!env) throw std::runtime_error("MMseqs2 result is missing the environmental A3M");
-  Searched s;
-  s.a3m = queryBlock(*uniref, 101) + "\n" + queryBlock(*env, 101) + "\n";
-  if (parseA3m(s.a3m).sequences[0] != sequence) throw std::runtime_error("MMseqs2 returned an A3M for a different query sequence");
-  s.hits = extractTemplateHits(files);
-  return s;
+  return search_detail::assembleSearchOne(sequence, runJob(">101\n" + sequence + "\n", "msa", "env", say));
 }
 #else
 ;
@@ -555,21 +678,15 @@ LF_PART_FN(3) Searched searchOne(const std::string& sequenceValue, const std::fu
 LF_PART_FN(3) std::vector<std::string> searchPaired(const std::vector<std::string>& unique, const std::function<void(const std::string&)>& say)
 #if LF_PART_HAS(3)
 {
+  if (unique.empty()) return {};
+  std::vector<std::string> normalized;
+  normalized.reserve(unique.size());
   std::string query;
-  for (size_t i = 0; i < unique.size(); ++i) query += ">" + std::to_string(101 + i) + "\n" + unique[i] + "\n";
-  auto files = readTarFiles(runJob(query, "pair", "pairgreedy", say));
-  const std::string* pair = findFile(files, "pair.a3m");
-  if (!pair) throw std::runtime_error("MMseqs2 pairing result is missing pair.a3m");
-  std::vector<std::string> out;
-  size_t depth = 0;
   for (size_t i = 0; i < unique.size(); ++i) {
-    out.push_back(queryBlock(*pair, 101 + (int)i) + "\n");
-    A3m a = parseA3m(out.back());
-    if (a.sequences[0] != unique[i]) throw std::runtime_error("MMseqs2 returned a paired A3M for a different query sequence");
-    if (i == 0) depth = a.sequences.size();
-    else if (a.sequences.size() != depth) throw std::runtime_error("MMseqs2 paired A3Ms do not have aligned row counts");
+    normalized.push_back(normalizedSequence(unique[i]));
+    query += ">" + std::to_string(101 + i) + "\n" + normalized.back() + "\n";
   }
-  return out;
+  return search_detail::assembleSearchPaired(normalized, runJob(query, "pair", "pairgreedy", say));
 }
 #else
 ;
