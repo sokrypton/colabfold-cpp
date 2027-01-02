@@ -8,6 +8,7 @@
 #endif
 #include "af3_export.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -49,6 +50,21 @@ void expectRefusal(Fn&& fn, const std::string& needle, const std::string& label)
   }
   check(threw, label + ": expected a refusal naming \"" + needle + "\", but nothing was thrown");
   check(got.find(needle) != std::string::npos, label + ": expected a refusal naming \"" + needle + "\", got \"" + got + "\"");
+}
+
+template <class Fn>
+void expectRefusalAny(Fn&& fn, const std::string& needleA, const std::string& needleB, const std::string& label) {
+  std::string got;
+  bool threw = false;
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    threw = true;
+    got = e.what();
+  }
+  check(threw, label + ": expected a refusal naming \"" + needleA + "\" or \"" + needleB + "\", but nothing was thrown");
+  check(got.find(needleA) != std::string::npos || got.find(needleB) != std::string::npos,
+        label + ": expected a refusal naming \"" + needleA + "\" or \"" + needleB + "\", got \"" + got + "\"");
 }
 
 struct TempDir {
@@ -117,8 +133,12 @@ void testCompact() {
   expectCompactRefusal(8, 8, 2, -1, 0, negative, "compact maxNz=-1 K=0");
   expectCompactRefusal(8, 8, 2, -2, -1, negative, "compact maxNz=-2 K=-1");
   expectCompactRefusal(8, 8, std::numeric_limits<size_t>::max() / 2, 4, 1, overflow, "compact rows * maxNz overflow");
+  expectCompactRefusal(8, 8, std::numeric_limits<size_t>::max() / 2, 4, 4, overflow,
+                       "compact rows * maxNz overflow when K == maxNz");
   expectCompactRefusal(4, 8, 2, 4, 2, tooShort, "compact short idx");
   expectCompactRefusal(8, 4, 2, 4, 2, tooShort, "compact short val");
+  expectCompactRefusal(4, 8, 2, 4, 4, tooShort, "compact short idx when K == maxNz");
+  expectCompactRefusal(8, 4, 2, 4, 4, tooShort, "compact short val when K == maxNz");
 
   // K == 0 with rows: both destinations are null, and memcpy to null is undefined even for no bytes.
   expectCompacted(2, 4, 0);
@@ -194,18 +214,41 @@ void testModelSeeds() {
                                "\", got \"" + got + "\"");
   }
 
-  // Not a seed by type. Each of these but {} reads as 0 or 1 through jsToNumber, so the job reader takes it.
+  // Direct parseModelSeed unit coverage: independent of whether jobFromJson rejects index-0 entries first.
   const std::string wrongType = "modelSeeds: seed must be a non-negative integer";
-  for (const char* seeds : {"[true]", "[false]", "[null]", "[\"\"]", "[\"  \"]", "[[]]", "[[1]]", "true", "false", "\"\"",
-                            "[1, true]", "[1, null]", "[1, \"\"]", "[1, []]", "[1, {}]"})
+  {
+    lf::Json n; n.kind = lf::Json::Number; n.n = 42.0;
+    check(lf::parseModelSeed(n) == 42.0, "parseModelSeed number 42");
+    lf::Json s; s.kind = lf::Json::String; s.s = " 42 ";
+    check(lf::parseModelSeed(s) == 42.0, "parseModelSeed numeric string");
+    lf::Json nulStr; nulStr.kind = lf::Json::String; nulStr.s = std::string("42\0junk", 7);
+    check(std::isnan(lf::parseModelSeed(nulStr)), "parseModelSeed embedded NUL returns NaN");
+    lf::Json onlyNul; onlyNul.kind = lf::Json::String; onlyNul.s = std::string("\0", 1);
+    check(std::isnan(lf::parseModelSeed(onlyNul)), "parseModelSeed single NUL returns NaN");
+    for (const char* raw : {"true", "false", "null", "\"\"", "\"  \"", "[]", "[1]", "{}"}) {
+      lf::Json bad = lf::JsonReader(raw, true).parse();
+      expectRefusal([&]() { (void)lf::parseModelSeed(bad); }, wrongType, std::string("parseModelSeed ") + raw);
+    }
+  }
+
+  // Index >= 1 invalid-type entries always reach exportAf3's parseModelSeed (jobFromJson only inspects list[0]).
+  for (const char* seeds : {"[1, true]", "[1, false]", "[1, null]", "[1, \"\"]", "[1, \"  \"]", "[1, []]", "[1, [1]]",
+                            "[1, {}]"})
     expectRefusal([&]() { (void)exportSeeds(dir, seeds); }, wrongType, std::string("modelSeeds ") + seeds);
 
-  // A number, and not a seed.
+  // Index-0 / scalar invalid-type entries are refused either by jobFromJson ("seed ...") or by exportAf3 ("modelSeeds: ...").
+  for (const char* seeds : {"[true]", "[false]", "[null]", "[\"\"]", "[\"  \"]", "[[]]", "[[1]]", "true", "false", "\"\"",
+                            "{}"})
+    expectRefusalAny([&]() { (void)exportSeeds(dir, seeds); }, wrongType, "seed ", std::string("modelSeeds ") + seeds);
+
+  // A number, and not a seed (including embedded NUL in JSON numeric string).
   const std::pair<const char*, const char*> wrongValue[] = {
       {"[1, -1]", "modelSeeds: -1 is not a seed"},
       {"[1, 1.5]", "modelSeeds: 1.5 is not a seed"},
       {"[1.5]", "modelSeeds: 1.5 is not a seed"},
       {"[1, \"x\"]", "modelSeeds: NaN is not a seed"},
+      {"[\"42\\u0000junk\"]", "modelSeeds: NaN is not a seed"},
+      {"[1, \"42\\u0000junk\"]", "modelSeeds: NaN is not a seed"},
   };
   for (const auto& [seeds, needle] : wrongValue) {
     const char* job = seeds;

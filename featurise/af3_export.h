@@ -271,15 +271,16 @@ struct RawSparseSink {
   int* idxPtr() noexcept { return idx.asInt(); }
   float* valPtr() noexcept { return val.asFloat(); }
   void compact(size_t rows, int maxNz, int K) {
-    // (the widths first: a negative maxNz is below any valid K, so the no-op below would take it)
+    // Validate widths, rows * maxNz overflow, and source buffer lengths before the K >= maxNz no-op
+    // (matching templates.h::compactSparseRows).
     if (K < 0 || maxNz < 0) throw std::runtime_error("RawSparseSink::compact: negative K or maxNz");
-    if (K >= maxNz) return;
-    // (K < maxNz here, so rows * K fits wherever rows * maxNz does)
     if (rows > 0 && (size_t)maxNz > std::numeric_limits<size_t>::max() / rows)
       throw std::runtime_error("RawSparseSink::compact: size overflow");
     const size_t srcNeed = rows * (size_t)maxNz;
     if (idx.size() < srcNeed || val.size() < srcNeed)
       throw std::runtime_error("RawSparseSink::compact: source buffer shorter than rows * maxNz");
+    if (K >= maxNz) return;
+    // (K < maxNz here, so rows * K fits wherever rows * maxNz does)
     const size_t newCount = rows * (size_t)K;
     RawWords newIdx(newCount);
     RawWords newVal(newCount);
@@ -2793,9 +2794,13 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
 
 // One modelSeeds entry: a number, or a number written as text ("42", as FoldBench's jobs do). jsToNumber alone
 // reads true as 1 and false, null, "" and [] as 0, so each of those folded at a seed the job never named.
+// Embedded NUL bytes are also rejected so strtod cannot silently accept a numeric prefix ("42\0junk").
 inline double parseModelSeed(const Json& v) {
   if (v.isNumber()) return v.n;
-  if (v.isString() && !trimWs(v.s).empty()) return jsToNumber(&v);
+  if (v.isString()) {
+    if (v.s.find('\0') != std::string::npos) return NAN;
+    if (!trimWs(v.s).empty()) return jsToNumber(&v);
+  }
   throw std::runtime_error("modelSeeds: seed must be a non-negative integer");
 }
 
