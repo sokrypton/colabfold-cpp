@@ -110,6 +110,13 @@ int main() {
     return callMain(port, std::move(flags));
   };
 
+  // runBatch supplies a local --weights=. first so a regression cannot trigger a fetch.
+  for (const std::string blank : {"--weights=", "--esm-weights="}) {
+    check(runBatch("af3", {"--model=openbind0", blank}, "blank.pdb --sequence=AG --embeddings-only\n") != 0,
+          "af3 must reject " + blank);
+    check(seenServerArgs.empty() && seenJobs.empty(), "af3 must reject the blank before dispatch");
+  }
+
   // AF3: per-line --embeddings-only, --pair-precision=fp32, and canonicalized --load-*-embedding paths.
   check(runBatch("af3", {"--model=openbind0"},
                  "emb1.pdb --sequence=AG --embeddings-only --pair-precision=fp32\n"
@@ -253,6 +260,13 @@ int main() {
   check(callMain("af2", {"cf", "--weights=.", "--serve=bad_srv_af2_save", "--save-embeddings"}) != 0,
         "af2 --serve with --save-embeddings must fail");
   check(!fs::exists("bad_srv_af2_save"), "af2 failed --serve must not create serve dir");
+
+  // Supplying the tower flag with no value is different from omitting it.
+  seenServerArgs.clear();
+  check(callMain("ef2", {"cf", "--weights=ef2_bundle", "--esmc-weights=", "--ccd=empty.cif", "--sequence=AG",
+                         "--load-pair-embedding=rel/pair.npy", "--out=blank.pdb"}) != 0,
+        "ef2 must reject a blank --esmc-weights even when it can skip the tower");
+  check(seenServerArgs.empty(), "ef2 must reject the blank before dispatch");
 
   // EF2: cold single fold with --weights=<bundle> and --load-pair-embedding=<npy> works WITHOUT --esmc-weights.
   seenServerArgs.clear();

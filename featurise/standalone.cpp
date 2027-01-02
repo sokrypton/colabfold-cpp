@@ -1520,6 +1520,10 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
     checkConfidence(run.list, name);
     for (auto& a : run.list) {
       std::string n = flagName(a);
+      // foldFlags removes checkpoint options before the backend sees them.
+      // Check each occurrence, including an empty duplicate after a valid directory.
+      if (a == "--weights=" || a == "--esm-weights=" || a == "--esmc-weights=")
+        throw std::runtime_error("--" + n + " requires a directory");
       if (n == "max-parallel-samples" && (name != "af3" || !AF3_SAMPLE_CAP))
         throw std::runtime_error("--max-parallel-samples is not supported by this backend");
       if (n == "use-dropout" && (name != "af2" || !AF2_DROPOUT || a != "--use-dropout"))
