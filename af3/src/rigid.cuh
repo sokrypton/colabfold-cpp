@@ -2,21 +2,29 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 // x (rows, 3) aligned onto target by the weighted Kabsch rotation (float64, Jacobi on H^T H; a
 // reflection is refused through the determinant's sign)
 inline void rigidAlign(float* x, const float* target, const float* w, int n,
                        float* eulerOut = nullptr, float eulerCoef = 0.f) {
+  if (n <= 0 || !x || !target || !w) return;
+  const size_t count = static_cast<size_t>(n);
   double tot = 0, cx[3] = {0, 0, 0}, ct[3] = {0, 0, 0};
-  for (int a = 0; a < n; ++a) { tot += w[a]; for (int k = 0; k < 3; ++k) { cx[k] += w[a] * x[a * 3 + k]; ct[k] += w[a] * target[a * 3 + k]; } }
+  for (size_t a = 0; a < count; ++a) {
+    const size_t idx = a * 3;
+    tot += w[a];
+    for (int k = 0; k < 3; ++k) { cx[k] += w[a] * x[idx + k]; ct[k] += w[a] * target[idx + k]; }
+  }
   tot = std::max(tot, 1e-8);
   for (int k = 0; k < 3; ++k) { cx[k] /= tot; ct[k] /= tot; }
   double h[9] = {0};                                   // h[i][j] = sum w (t_i)(x_j)
-  for (int a = 0; a < n; ++a) {
+  for (size_t a = 0; a < count; ++a) {
     if (w[a] == 0) continue;
+    const size_t idx = a * 3;
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
-      h[i * 3 + j] += w[a] * (target[a * 3 + i] - ct[i]) * (x[a * 3 + j] - cx[j]);
+      h[i * 3 + j] += w[a] * (target[idx + i] - ct[i]) * (x[idx + j] - cx[j]);
   }
   // SVD of h through the eigendecomposition of h^T h
   double m[9], v[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -38,18 +46,27 @@ inline void rigidAlign(float* x, const float* target, const float* w, int n,
     }
   }
   double ev[3] = {m[0], m[4], m[8]};
-  int order[3] = {0, 1, 2};
-  std::sort(order, order + 3, [&](int a, int b) { return ev[a] > ev[b]; });
+  // 3-element NaN-safe descending sort (avoids std::sort UB when NaN breaks strict weak ordering).
+  auto gtEv = [&](int a, int b) noexcept {
+    const bool aNan = std::isnan(ev[a]), bNan = std::isnan(ev[b]);
+    if (aNan != bNan) return !aNan;
+    return ev[a] > ev[b];
+  };
+  int o0 = 0, o1 = 1, o2 = 2;
+  if (gtEv(o1, o0)) std::swap(o0, o1);
+  if (gtEv(o2, o1)) std::swap(o1, o2);
+  if (gtEv(o1, o0)) std::swap(o0, o1);
+  int order[3] = {o0, o1, o2};
   double vv[9], uu[9] = {0};
   bool good[3] = {false, false, false};
   double floor = 1e-12 * fabs(ev[order[0]] ? ev[order[0]] : 1);
   for (int c = 0; c < 3; ++c) {
     for (int r = 0; r < 3; ++r) vv[r * 3 + c] = v[r * 3 + order[c]];
-    double sig = sqrt(std::max(ev[order[c]], 0.0));
-    if (ev[order[c]] <= floor) continue;
+    if (!std::isfinite(ev[order[c]]) || !(ev[order[c]] > floor)) continue;
+    double sig = sqrt(ev[order[c]]);
     for (int r = 0; r < 3; ++r) { double s = 0; for (int k = 0; k < 3; ++k) s += h[r * 3 + k] * vv[k * 3 + c]; uu[r * 3 + c] = s / sig; }
     double len = sqrt(uu[c] * uu[c] + uu[3 + c] * uu[3 + c] + uu[6 + c] * uu[6 + c]);
-    if (fabs(len - 1) > 1e-6) { uu[c] = uu[3 + c] = uu[6 + c] = 0; } else good[c] = true;
+    if (!(fabs(len - 1) <= 1e-6)) { uu[c] = uu[3 + c] = uu[6 + c] = 0; } else good[c] = true;
   }
   for (int c = 0; c < 3; ++c) {                       // complete a rank-deficient U orthonormally
     if (good[c]) continue;
@@ -60,7 +77,11 @@ inline void rigidAlign(float* x, const float* target, const float* w, int n,
       double len = sqrt(wv[0] * wv[0] + wv[1] * wv[1] + wv[2] * wv[2]);
       if (len > bestLen) { bestLen = len; for (int r = 0; r < 3; ++r) best[r] = wv[r]; }
     }
-    for (int r = 0; r < 3; ++r) uu[r * 3 + c] = best[r] / bestLen;
+    if (bestLen > 0.0 && std::isfinite(bestLen)) {
+      for (int r = 0; r < 3; ++r) uu[r * 3 + c] = best[r] / bestLen;
+    } else {
+      for (int r = 0; r < 3; ++r) uu[r * 3 + c] = (r == c) ? 1.0 : 0.0;
+    }
     good[c] = true;
   }
   double uvt[9];
@@ -68,16 +89,20 @@ inline void rigidAlign(float* x, const float* target, const float* w, int n,
   double det = uvt[0] * (uvt[4] * uvt[8] - uvt[5] * uvt[7]) - uvt[1] * (uvt[3] * uvt[8] - uvt[5] * uvt[6]) + uvt[2] * (uvt[3] * uvt[7] - uvt[4] * uvt[6]);
   double sign = det < 0 ? -1 : 1, r[9];
   for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { double s = 0; for (int k = 0; k < 3; ++k) s += uu[i * 3 + k] * (k == 2 ? sign : 1) * vv[j * 3 + k]; r[i * 3 + j] = s; }
-  for (int a = 0; a < n; ++a) {
-    double d[3] = {x[a * 3] - cx[0], x[a * 3 + 1] - cx[1], x[a * 3 + 2] - cx[2]};
+  for (size_t a = 0; a < count; ++a) {
+    const size_t idx = a * 3;
+    double d[3] = {x[idx] - cx[0], x[idx + 1] - cx[1], x[idx + 2] - cx[2]};
     for (int i = 0; i < 3; ++i) {
       float al = (float)(d[0] * r[i * 3] + d[1] * r[i * 3 + 1] + d[2] * r[i * 3 + 2] + ct[i]);
-      if (eulerOut) eulerOut[a * 3 + i] = al + eulerCoef * (al - target[a * 3 + i]);
-      else x[a * 3 + i] = al;
+      if (eulerOut) eulerOut[idx + i] = al + eulerCoef * (al - target[idx + i]);
+      else x[idx + i] = al;
     }
   }
 }
 inline void rigidAlign(std::vector<float>& x, const std::vector<float>& target, const std::vector<float>& w, int n) {
+  if (n <= 0) return;
+  const size_t count = static_cast<size_t>(n);
+  if (count > x.size() / 3 || count > target.size() / 3 || count > w.size()) return;
   rigidAlign(x.data(), target.data(), w.data(), n);
 }
 
