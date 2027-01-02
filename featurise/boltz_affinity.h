@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -26,9 +27,161 @@
 #include <vector>
 
 #include "featurise.h"
+#include "simd_detect.h"
 #include "../structure.h"
+#if LF_SIMD_X86_AVX2_CAPABLE
+#  include <immintrin.h>
+#endif
+
+// The crop's two fast paths, each with its plain reference behind 0. Neither changes a bit of the output.
+//   LF_BOLTZ_AFFINITY_SIMD        1: the nearest-binder distances use AVX2 where the CPU has it; 0: scalar
+//   LF_BOLTZ_AFFINITY_WINDOW_IDX  1: a residue window is a binary search of the chain's sorted residue numbers;
+//                                 0: a scan of the chain for every window width
+#ifndef LF_BOLTZ_AFFINITY_SIMD
+#  define LF_BOLTZ_AFFINITY_SIMD 1
+#endif
+#ifndef LF_BOLTZ_AFFINITY_WINDOW_IDX
+#  define LF_BOLTZ_AFFINITY_WINDOW_IDX 1
+#endif
+
+// A fused multiply-add rounds once where the reference rounds twice, so contraction is off in both distance kernels
+// whatever the translation unit's flags (-mfma, -march=native).
+#if defined(__GNUC__) && !defined(__clang__)
+#  define LF_BOLTZ_AFFINITY_NO_FMA_FN inline __attribute__((optimize("fp-contract=off")))
+#  if defined(__AVX2__)
+#    define LF_BOLTZ_AFFINITY_AVX2_FN inline __attribute__((optimize("fp-contract=off")))
+#  else
+#    define LF_BOLTZ_AFFINITY_AVX2_FN inline __attribute__((optimize("fp-contract=off"), target("avx2"), noinline))
+#  endif
+#  define LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK
+#elif defined(__clang__)
+#  define LF_BOLTZ_AFFINITY_NO_FMA_FN inline
+#  if defined(__AVX2__)
+#    define LF_BOLTZ_AFFINITY_AVX2_FN inline
+#  else
+#    define LF_BOLTZ_AFFINITY_AVX2_FN inline __attribute__((target("avx2"), noinline))
+#  endif
+#  define LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK _Pragma("clang fp contract(off)")
+#else
+#  define LF_BOLTZ_AFFINITY_NO_FMA_FN inline
+#  define LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK
+#endif
+
+// Prevent Clang's -ffp-contract=fast backend from fusing a product into a later add (_Pragma("clang fp contract(off)")
+// alone is overridden by -ffp-contract=fast, and <immintrin.h> intrinsics sit outside the pragma's scope). Zero cost on GCC.
+#if defined(__clang__) && !defined(__CUDA_ARCH__) && (defined(__x86_64__) || defined(__i386__))
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) __asm__("" : "+x"(v))
+#elif defined(__clang__) && !defined(__CUDA_ARCH__) && defined(__aarch64__)
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) __asm__("" : "+w"(v))
+#elif defined(__clang__) && !defined(__CUDA_ARCH__)
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) do { volatile auto _ba_nc = (v); (v) = _ba_nc; } while (0)
+#else
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) ((void)0)
+#endif
 
 namespace lf {
+
+namespace boltz_affinity_detail {
+
+// dist[t]: the distance from centre[t] (T x 3) to the nearest of the nBinder points (bx, by, bz). Squared distances are
+// compared before a single sqrt per token. The coordinates are finite (boltzAffinityCrop checks), so a square may
+// overflow to +Inf but nothing here is NaN.
+LF_BOLTZ_AFFINITY_NO_FMA_FN void nearestBinderDistScalar(const float* centre, int T, const float* bx, const float* by,
+                                                         const float* bz, size_t nBinder, float* dist) {
+  LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK
+  for (int t = 0; t < T; ++t) {
+    const float tx = centre[(size_t)t * 3 + 0];
+    const float ty = centre[(size_t)t * 3 + 1];
+    const float tz = centre[(size_t)t * 3 + 2];
+    float bestSq = INFINITY;
+    for (size_t i = 0; i < nBinder; ++i) {
+      const float dx = tx - bx[i];
+      const float dy = ty - by[i];
+      const float dz = tz - bz[i];
+      float xx = dx * dx, yy = dy * dy, zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      float s = 0;
+      s += xx;
+      s += yy;
+      s += zz;
+      bestSq = std::min(bestSq, s);
+    }
+    dist[(size_t)t] = std::sqrt(bestSq);
+  }
+}
+
+#if LF_SIMD_X86_AVX2_CAPABLE
+// Two tokens against eight binder atoms at a time, the operations and their order as above (the leading 0 + x*x is x*x
+// exactly in every rounding mode). An odd last token is paired with itself.
+LF_BOLTZ_AFFINITY_AVX2_FN void nearestBinderDistAvx2(const float* centre, int T, const float* bx, const float* by,
+                                                     const float* bz, size_t nBinder, float* dist) {
+  LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK
+  const size_t n = T > 0 ? (size_t)T : 0, nVec = nBinder & ~(size_t)7;
+  for (size_t t = 0; t < n; t += 2) {
+    const size_t u = t + 1 < n ? t + 1 : t;
+    const float tx = centre[t * 3 + 0], ty = centre[t * 3 + 1], tz = centre[t * 3 + 2];
+    const float ux = centre[u * 3 + 0], uy = centre[u * 3 + 1], uz = centre[u * 3 + 2];
+    const __m256 vtx = _mm256_set1_ps(tx), vty = _mm256_set1_ps(ty), vtz = _mm256_set1_ps(tz);
+    const __m256 vux = _mm256_set1_ps(ux), vuy = _mm256_set1_ps(uy), vuz = _mm256_set1_ps(uz);
+    __m256 bestT = _mm256_set1_ps(INFINITY), bestU = bestT;
+    for (size_t i = 0; i < nVec; i += 8) {
+      const __m256 vbx = _mm256_loadu_ps(bx + i), vby = _mm256_loadu_ps(by + i), vbz = _mm256_loadu_ps(bz + i);
+      __m256 dx = _mm256_sub_ps(vtx, vbx), dy = _mm256_sub_ps(vty, vby), dz = _mm256_sub_ps(vtz, vbz);
+      __m256 xx = _mm256_mul_ps(dx, dx), yy = _mm256_mul_ps(dy, dy), zz = _mm256_mul_ps(dz, dz);
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      __m256 s = _mm256_add_ps(_mm256_add_ps(xx, yy), zz);
+      bestT = _mm256_min_ps(s, bestT);
+      dx = _mm256_sub_ps(vux, vbx); dy = _mm256_sub_ps(vuy, vby); dz = _mm256_sub_ps(vuz, vbz);
+      xx = _mm256_mul_ps(dx, dx); yy = _mm256_mul_ps(dy, dy); zz = _mm256_mul_ps(dz, dz);
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      s = _mm256_add_ps(_mm256_add_ps(xx, yy), zz);
+      bestU = _mm256_min_ps(s, bestU);
+    }
+    // both minima at once: interleaved, then folded to {t, u}
+    const __m256 m8 = _mm256_min_ps(_mm256_unpacklo_ps(bestT, bestU), _mm256_unpackhi_ps(bestT, bestU));
+    __m128 m = _mm_min_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+    m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+    float sqT = _mm_cvtss_f32(m), sqU = _mm_cvtss_f32(_mm_shuffle_ps(m, m, 1));
+    for (size_t i = nVec; i < nBinder; ++i) {
+      float dx = tx - bx[i], dy = ty - by[i], dz = tz - bz[i];
+      float xx = dx * dx, yy = dy * dy, zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      sqT = std::min(sqT, (xx + yy) + zz);
+      dx = ux - bx[i]; dy = uy - by[i]; dz = uz - bz[i];
+      xx = dx * dx; yy = dy * dy; zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      sqU = std::min(sqU, (xx + yy) + zz);
+    }
+    dist[t] = std::sqrt(sqT);
+    dist[u] = std::sqrt(sqU);
+  }
+}
+#endif
+
+inline void nearestBinderDist(const float* centre, int T, const float* bx, const float* by, const float* bz,
+                              size_t nBinder, float* dist) {
+#if LF_BOLTZ_AFFINITY_SIMD && LF_SIMD_X86_AVX2_CAPABLE
+  if (lf::detail::hasAvx2()) {
+    nearestBinderDistAvx2(centre, T, bx, by, bz, nBinder, dist);
+    return;
+  }
+#endif
+  nearestBinderDistScalar(centre, T, bx, by, bz, nBinder, dist);
+}
+
+// One chain's tokens as (residue number, token), ascending. Empty until the crop first visits the chain.
+struct ChainResIndex {
+  std::vector<std::pair<int64_t, int>> sorted;
+
+  void build(const int* tokens, int count, const int* resIdx) {
+    sorted.reserve((size_t)count);
+    for (int i = 0; i < count; ++i) sorted.emplace_back((int64_t)resIdx[tokens[i]], tokens[i]);
+    // a polymer's residues are usually in order already
+    if (!std::is_sorted(sorted.begin(), sorted.end())) std::sort(sorted.begin(), sorted.end());
+  }
+};
+
+}  // namespace boltz_affinity_detail
 
 // Use this input's ids: the thread's chainNames() may still hold a previous fold. A ligand appended on
 // the command line to a job takes the first label no job chain holds (appendChainIds).
@@ -125,29 +278,15 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
   }
   // Compact binder coordinates and compare squared distances before a single sqrt per token (exact 0-ULP monotone).
   const size_t nBinder = binderIdx.size();
-  std::vector<float> binderPos(nBinder * 3);
-  for (size_t i = 0; i < nBinder; ++i)
-    std::memcpy(binderPos.data() + i * 3, centre.data() + (size_t)binderIdx[i] * 3, 3 * sizeof(float));
-  std::vector<float> dist((size_t)T);
-  const float* cPtr = centre.data();
-  const float* bPtr = binderPos.data();
-  for (int t = 0; t < T; ++t) {
-    const float tx = cPtr[(size_t)t * 3 + 0];
-    const float ty = cPtr[(size_t)t * 3 + 1];
-    const float tz = cPtr[(size_t)t * 3 + 2];
-    float bestSq = INFINITY;
-    for (size_t i = 0; i < nBinder; ++i) {
-      const float dx = tx - bPtr[i * 3 + 0];
-      const float dy = ty - bPtr[i * 3 + 1];
-      const float dz = tz - bPtr[i * 3 + 2];
-      float s = 0;
-      s += dx * dx;
-      s += dy * dy;
-      s += dz * dz;
-      bestSq = std::min(bestSq, s);
-    }
-    dist[(size_t)t] = std::sqrt(bestSq);
+  std::vector<float> bx(nBinder), by(nBinder), bz(nBinder);
+  for (size_t i = 0; i < nBinder; ++i) {
+    const float* p = centre.data() + (size_t)binderIdx[i] * 3;
+    bx[i] = p[0];
+    by[i] = p[1];
+    bz[i] = p[2];
   }
+  std::vector<float> dist((size_t)T);
+  boltz_affinity_detail::nearestBinderDist(centre.data(), T, bx.data(), by.data(), bz.data(), nBinder, dist.data());
   std::vector<int> order((size_t)T);
   for (int t = 0; t < T; ++t) order[(size_t)t] = t;
   std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return dist[(size_t)x] < dist[(size_t)y]; });
@@ -174,20 +313,49 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
   std::vector<uint8_t> inCropped((size_t)T, 0);
   int croppedCount = 0, croppedProteinCount = 0;
   int64_t totalAtoms = 0;
-  std::vector<int> take, fresh;
-  take.reserve(64);
+  std::vector<int> fresh;
   fresh.reserve(64);
+#if LF_BOLTZ_AFFINITY_WINDOW_IDX
+  std::vector<boltz_affinity_detail::ChainResIndex> resIndex((size_t)nChains + 1);   // (nChains: the last chain's number)
+#else
+  std::vector<int> take;
+  take.reserve(64);
+#endif
   const int* resIdx = b.residueIndex.data();
   for (int idx : order) {
     const int ch = chainOfTok[(size_t)idx];
     const int cLo = chainOff[(size_t)ch], cHi = chainOff[(size_t)ch + 1];
     const int cLen = cHi - cLo;
     const int* chPtr = chainTok.data() + cLo;
-    const int* takePtr = chPtr;
-    int takeLen = cLen;
+    fresh.clear();
+    int64_t freshAtoms = 0;
+    int freshProtein = 0;
+    // (inCropped is marked below, only once the whole window is known to fit)
+    auto consider = [&](int t) {
+      if (inCropped[(size_t)t]) return;
+      fresh.push_back(t);
+      freshAtoms += atoms[(size_t)t];
+      if (!b.isLigand[(size_t)t]) ++freshProtein;
+    };
     if (cLen > NEIGHBOURHOOD) {
       // the query token's residue, then its neighbours one residue each side at a time, inside +-10 residues
       const int64_t r = resIdx[idx];
+#if LF_BOLTZ_AFFINITY_WINDOW_IDX
+      auto& index = resIndex[(size_t)ch];
+      if (index.sorted.empty()) index.build(chPtr, cLen, resIdx);
+      const auto first = index.sorted.cbegin(), last = index.sorted.cend();
+      // [itLo, itHi) is the window: a step only ever widens it
+      auto itLo = std::lower_bound(first, last, r, [](const std::pair<int64_t, int>& e, int64_t v) { return e.first < v; });
+      auto itHi = itLo;
+      for (int64_t step = 0;; ++step) {
+        while (itLo != first && std::prev(itLo)->first >= r - step) --itLo;
+        while (itHi != last && itHi->first <= r + step) ++itHi;
+        if (itHi - itLo >= NEIGHBOURHOOD) break;
+        if (step >= NEIGHBOURHOOD)   // (Boltz's loop would never end here: refused rather than hung)
+          throw std::runtime_error("the affinity crop finds fewer than 10 tokens within 10 residues of token " + std::to_string(idx));
+      }
+      for (auto it = itLo; it != itHi; ++it) consider(it->second);
+#else
       auto fillWindow = [&](int64_t lo, int64_t hi) {
         take.clear();
         for (int i = 0; i < cLen; ++i) {
@@ -204,19 +372,10 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
         ++step;
         fillWindow(r - step, r + step);
       }
-      takePtr = take.data();
-      takeLen = (int)take.size();
-    }
-    fresh.clear();
-    int64_t freshAtoms = 0;
-    int freshProtein = 0;
-    for (int i = 0; i < takeLen; ++i) {
-      const int t = takePtr[i];
-      if (!inCropped[(size_t)t]) {
-        fresh.push_back(t);
-        freshAtoms += atoms[(size_t)t];
-        if (!b.isLigand[(size_t)t]) ++freshProtein;
-      }
+      for (int t : take) consider(t);
+#endif
+    } else {
+      for (int i = 0; i < cLen; ++i) consider(chPtr[i]);
     }
     if ((int)fresh.size() > MAX_TOKENS - croppedCount || totalAtoms + freshAtoms > MAX_ATOMS ||
         croppedProteinCount + freshProtein > MAX_PROTEIN)
