@@ -51,7 +51,7 @@
 #  if defined(__AVX2__)
 #    define LF_BOLTZ_AFFINITY_AVX2_FN inline __attribute__((optimize("fp-contract=off")))
 #  else
-#    define LF_BOLTZ_AFFINITY_AVX2_FN inline __attribute__((target("avx2"), optimize("fp-contract=off"), noinline))
+#    define LF_BOLTZ_AFFINITY_AVX2_FN inline __attribute__((optimize("fp-contract=off"), target("avx2"), noinline))
 #  endif
 #  define LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK
 #elif defined(__clang__)
@@ -65,6 +65,18 @@
 #else
 #  define LF_BOLTZ_AFFINITY_NO_FMA_FN inline
 #  define LF_BOLTZ_AFFINITY_FP_CONTRACT_OFF_BLOCK
+#endif
+
+// Prevent Clang's -ffp-contract=fast backend from fusing a product into a later add (_Pragma("clang fp contract(off)")
+// alone is overridden by -ffp-contract=fast, and <immintrin.h> intrinsics sit outside the pragma's scope). Zero cost on GCC.
+#if defined(__clang__) && !defined(__CUDA_ARCH__) && (defined(__x86_64__) || defined(__i386__))
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) __asm__("" : "+x"(v))
+#elif defined(__clang__) && !defined(__CUDA_ARCH__) && defined(__aarch64__)
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) __asm__("" : "+w"(v))
+#elif defined(__clang__) && !defined(__CUDA_ARCH__)
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) do { volatile auto _ba_nc = (v); (v) = _ba_nc; } while (0)
+#else
+#  define LF_BOLTZ_AFFINITY_NO_CONTRACT(v) ((void)0)
 #endif
 
 namespace lf {
@@ -86,10 +98,12 @@ LF_BOLTZ_AFFINITY_NO_FMA_FN void nearestBinderDistScalar(const float* centre, in
       const float dx = tx - bx[i];
       const float dy = ty - by[i];
       const float dz = tz - bz[i];
+      float xx = dx * dx, yy = dy * dy, zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
       float s = 0;
-      s += dx * dx;
-      s += dy * dy;
-      s += dz * dz;
+      s += xx;
+      s += yy;
+      s += zz;
       bestSq = std::min(bestSq, s);
     }
     dist[(size_t)t] = std::sqrt(bestSq);
@@ -113,10 +127,14 @@ LF_BOLTZ_AFFINITY_AVX2_FN void nearestBinderDistAvx2(const float* centre, int T,
     for (size_t i = 0; i < nVec; i += 8) {
       const __m256 vbx = _mm256_loadu_ps(bx + i), vby = _mm256_loadu_ps(by + i), vbz = _mm256_loadu_ps(bz + i);
       __m256 dx = _mm256_sub_ps(vtx, vbx), dy = _mm256_sub_ps(vty, vby), dz = _mm256_sub_ps(vtz, vbz);
-      __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
+      __m256 xx = _mm256_mul_ps(dx, dx), yy = _mm256_mul_ps(dy, dy), zz = _mm256_mul_ps(dz, dz);
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      __m256 s = _mm256_add_ps(_mm256_add_ps(xx, yy), zz);
       bestT = _mm256_min_ps(s, bestT);
       dx = _mm256_sub_ps(vux, vbx); dy = _mm256_sub_ps(vuy, vby); dz = _mm256_sub_ps(vuz, vbz);
-      s = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
+      xx = _mm256_mul_ps(dx, dx); yy = _mm256_mul_ps(dy, dy); zz = _mm256_mul_ps(dz, dz);
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      s = _mm256_add_ps(_mm256_add_ps(xx, yy), zz);
       bestU = _mm256_min_ps(s, bestU);
     }
     // both minima at once: interleaved, then folded to {t, u}
@@ -126,9 +144,13 @@ LF_BOLTZ_AFFINITY_AVX2_FN void nearestBinderDistAvx2(const float* centre, int T,
     float sqT = _mm_cvtss_f32(m), sqU = _mm_cvtss_f32(_mm_shuffle_ps(m, m, 1));
     for (size_t i = nVec; i < nBinder; ++i) {
       float dx = tx - bx[i], dy = ty - by[i], dz = tz - bz[i];
-      sqT = std::min(sqT, dx * dx + dy * dy + dz * dz);
+      float xx = dx * dx, yy = dy * dy, zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      sqT = std::min(sqT, (xx + yy) + zz);
       dx = ux - bx[i]; dy = uy - by[i]; dz = uz - bz[i];
-      sqU = std::min(sqU, dx * dx + dy * dy + dz * dz);
+      xx = dx * dx; yy = dy * dy; zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
+      sqU = std::min(sqU, (xx + yy) + zz);
     }
     dist[t] = std::sqrt(sqT);
     dist[u] = std::sqrt(sqU);

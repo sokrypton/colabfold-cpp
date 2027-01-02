@@ -61,10 +61,12 @@ REF_FN void refNearest(const float* cPtr, int T, const float* bPtr, size_t nBind
       const float dx = tx - bPtr[i * 3 + 0];
       const float dy = ty - bPtr[i * 3 + 1];
       const float dz = tz - bPtr[i * 3 + 2];
+      float xx = dx * dx, yy = dy * dy, zz = dz * dz;
+      LF_BOLTZ_AFFINITY_NO_CONTRACT(xx); LF_BOLTZ_AFFINITY_NO_CONTRACT(yy); LF_BOLTZ_AFFINITY_NO_CONTRACT(zz);
       float s = 0;
-      s += dx * dx;
-      s += dy * dy;
-      s += dz * dz;
+      s += xx;
+      s += yy;
+      s += zz;
       bestSq = std::min(bestSq, s);
     }
     dist[(size_t)t] = std::sqrt(bestSq);
