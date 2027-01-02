@@ -65,14 +65,21 @@ static void bijectiveAlignedSet() {
   }
   {
     det::BijectiveAlignedSet s;
+    s.prefetchSlot(1);  // uninitialized prefetch must be a safe no-op
     refuses<std::runtime_error>("BijectiveAlignedSet::findOrPrepare: uninitialized",
                                 [&] { s.findOrPrepare(1, "ACDE", code.data(), 4, 0, false, noRows, 4); });
+    refuses<std::runtime_error>("BijectiveAlignedSet::commit: slot index out of range",
+                                [&] { s.commit(0, 1, 0, "ACDE", 4, 0); });
     refuses<std::overflow_error>("BijectiveAlignedSet::rehash: capacity overflow", [&] { s.rehash(noRows); });
   }
   {
-    // one row past the 31 bits used to lose its top bit and name row 0
+    // one row past the 31 bits used to lose its top bit and name row 0; OOB slot indices must also be refused
     det::BijectiveAlignedSet s;
     s.init(1);
+    refuses<std::runtime_error>("BijectiveAlignedSet::commit: slot index out of range",
+                                [&] { s.commit(s.slots.size(), 1, 0, "ACDE", 4, 0); });
+    refuses<std::runtime_error>("BijectiveAlignedSet::commit: slot index out of range",
+                                [&] { s.commit(SIZE_MAX, 1, 0, "ACDE", 4, 0); });
     const size_t at = s.findOrPrepare(1, "ACDE", code.data(), 4, 0, false, noRows, 4);
     refuses<std::overflow_error>("BijectiveAlignedSet::commit: index exceeds 31-bit slot encoding",
                                  [&] { s.commit(at, 1, (UINT32_MAX >> 1) + 1u, "ACDE", 4, 0); });
@@ -121,7 +128,8 @@ static void labelTable() {
   refuses<std::overflow_error>("LabelTable: capacity overflow", [] { det::LabelTable t((SIZE_MAX >> 1) + 1); });
   {
     det::LabelTable t(64);
-    t.slots.clear();
+    std::vector<det::LabelTable::Slot>{}.swap(t.slots);
+    CHECK(t.find("HUMAN") == UINT32_MAX);
     refuses<std::overflow_error>("LabelTable::rehash: capacity overflow", [&] { t.rehash(); });
     refuses<std::overflow_error>("LabelTable::rehash: capacity overflow", [&] { t.intern("HUMAN"); });
   }
@@ -155,6 +163,12 @@ static void codeRowSet() {
     refuses<std::runtime_error>("CodeRowSet::insertPtrWithHash: uninitialized",
                                 [&] { s.insertPtrWithHash(keys[0].data(), 1); });
     CHECK(!s.containsWithHash(keys[0].data(), 1));
+    // hash == 0 must not corrupt the empty-slot sentinel (0) or break deduplication
+    s.init(4, 1);
+    for (int rep = 0; rep < 70; ++rep) s.insertPtrWithHash(keys[0].data(), 0);
+    CHECK(s.count == 1);
+    CHECK(s.containsWithHash(keys[0].data(), 0));
+    CHECK(!s.containsWithHash(keys[1].data(), 0));
   }
   {
     // the 64th key used to take the last empty slot, and the next probe for an absent key never ended

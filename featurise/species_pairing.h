@@ -1197,7 +1197,7 @@ struct BijectiveAlignedSet {
   }
 
   void prefetchSlot(uint64_t h) const noexcept {
-    prefetchWrite(&slots[(size_t)h & mask]);
+    if (!slots.empty()) prefetchWrite(&slots[(size_t)h & mask]);
   }
 
   // Checks membership using exact bijective code hash (if !hasAlias) or exact aligned hash (if hasAlias) + exact byte compare.
@@ -1228,6 +1228,7 @@ struct BijectiveAlignedSet {
   }
 
   void commit(size_t idx, uint64_t h, uint32_t rowIndex, const char* alignedData, size_t len, uint8_t hasAlias) {
+    if (idx >= slots.size()) throw std::runtime_error("BijectiveAlignedSet::commit: slot index out of range");
     // Slot::refAndFlag keeps 31 bits for the row (or alias) index.
     if (rowIndex > (UINT32_MAX >> 1) || (hasAlias && aliasOffsets.size() > (UINT32_MAX >> 1)))
       throw std::overflow_error("BijectiveAlignedSet::commit: index exceeds 31-bit slot encoding");
@@ -1354,6 +1355,7 @@ struct LabelTable {
   }
 
   uint32_t find(std::string_view sv) const {
+    if (slots.empty()) return UINT32_MAX;
     const uint64_t h = hashBytes(sv.data(), sv.size());
     size_t idx = (size_t)h & mask;
     while (slots[idx].hash) {
@@ -1387,6 +1389,7 @@ struct CodeRowSet {
 
   void insertPtrWithHash(const uint8_t* ptr, uint64_t h) {
     if (slots.empty()) throw std::runtime_error("CodeRowSet::insertPtrWithHash: uninitialized");
+    if (h == 0) h = 1;
     size_t idx = (size_t)h & mask;
     while (slots[idx].hash) {
       if (slots[idx].hash == h &&
@@ -1403,6 +1406,7 @@ struct CodeRowSet {
 
   bool containsWithHash(const uint8_t* ptr, uint64_t h) const noexcept {
     if (slots.empty()) return false;
+    if (h == 0) h = 1;
     size_t idx = (size_t)h & mask;
     while (slots[idx].hash) {
       if (slots[idx].hash == h &&
@@ -1880,7 +1884,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
           const size_t width = widths[c];
           const char* base = a3ms[c].data();
           const size_t cStart = ch.start, cEnd = ch.end;
-          const size_t estRows = (cEnd - cStart) / std::max<size_t>(64, width + 48) + 8;
+          const size_t chunkBytes = cEnd - cStart;
+          const size_t rawEst = chunkBytes / std::max<size_t>(64, width + 48) + 8;
+          const size_t estRows = width > 0 ? std::min(rawEst, chunkBytes / width + 1) : rawEst;
           ch.recs.reserve(estRows);
           ch.codeSlab.reserve(estRows * width + 64);
 
@@ -2135,9 +2141,11 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     size_t minNonEmpty = SIZE_MAX;
     for (size_t c : activeChains) minNonEmpty = std::min(minNonEmpty, rawOcc[c].size());
     if (minNonEmpty != SIZE_MAX) {
+      const size_t estCells =
+          detail::checkedMulSize(minNonEmpty, chains, "pairBySpecies: label group table size overflow");
       validGroups.reserve(minNonEmpty);
-      grpBeg.reserve(minNonEmpty * chains);
-      grpCnt.reserve(minNonEmpty * chains);
+      grpBeg.reserve(estCells);
+      grpCnt.reserve(estCells);
     }
     std::vector<uint32_t> curBeg(chains, 0);
     std::vector<uint32_t> curCnt(chains, 0);
@@ -2354,7 +2362,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     const uint32_t take = validGroups[vid].take;
     auto& bucket = bySpan[present];
     const size_t oldSz = bucket.size();
-    bucket.resize(oldSz + detail::checkedMulSize(take, chains, "pairBySpecies: pair table size overflow"), -1);
+    const size_t delta = detail::checkedMulSize(take, chains, "pairBySpecies: pair table size overflow");
+    if (delta > SIZE_MAX - oldSz) throw std::overflow_error("pairBySpecies: pair table size overflow");
+    bucket.resize(oldSz + delta, -1);
     const uint32_t* bRow = grpBeg.data() + vid * chains;
     const uint32_t* cRow = grpCnt.data() + vid * chains;
     for (size_t c = 0; c < chains; ++c) {
