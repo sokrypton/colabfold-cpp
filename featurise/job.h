@@ -546,7 +546,11 @@ struct Expanded {
 // other chain holds - what AlphaFold 3 writes, so an output's chains are the input's (FoldBench pairs them by id)
 inline std::string asymChainLabel(size_t a) {
   std::string s;
-  for (long at = (long)a; at >= 0; at = at / 26 - 1) s.push_back((char)('A' + at % 26));
+  for (;;) {
+    s.push_back((char)('A' + (a % 26)));
+    if (a < 26) break;
+    a = a / 26 - 1;
+  }
   std::reverse(s.begin(), s.end());
   return s;
 }
@@ -622,10 +626,11 @@ LF_PART_FN(7) Expanded expandEntities(const std::vector<Entity>& entities)
       for (const auto& m : e.modifications) normModCodes.push_back(upper(trimWs(m.code)));
     }
     for (int copy = 0; copy < copies; ++copy) {
-      const std::string id = copy < (int)e.ids.size() ? e.ids[copy] : std::string();
+      const std::string id = (size_t)copy < e.ids.size() ? e.ids[(size_t)copy] : std::string();
       if (isPoly) { x.polymerIds.push_back(id); x.polymerCyclic.push_back(e.cyclic); }
       else x.ligandIds.push_back(id);
       if (isPoly) {
+        if (x.chains.size() >= (size_t)INT_MAX) throw Refusal("too many polymer chains");
         const int chainIdx = (int)x.chains.size();
         for (size_t mi = 0; mi < e.modifications.size(); ++mi)
           x.modifications.push_back({chainIdx, e.modifications[mi].position, normModCodes[mi]});
@@ -689,6 +694,8 @@ LF_PART_FN(7) Expanded expandEntities(const std::vector<Entity>& entities)
     if (e.type != "crosslink") continue;
     auto parsed = parseCrosslink(e.value);
     const CrosslinkerEntry* xl = crosslinker(parsed->name);
+    if (x.chains.size() > (size_t)INT_MAX || x.ligands.size() > (size_t)INT_MAX - x.chains.size())
+      throw Refusal("too many chains for crosslink ligand index");
     int ligandAsym = (int)(x.chains.size() + x.ligands.size());
     std::vector<BondEnd> ends;
     int k = 0;
@@ -785,7 +792,7 @@ struct JobTemplate { std::string text; int chain = 0; std::string label; bool ha
 inline bool implicitBackboneLink(const std::string& kind, char letterA, char letterB, bool modifiedA, bool modifiedB,
                                  int residueA, const std::string& atomA, int residueB, const std::string& atomB) {
   if (residueB < residueA) return implicitBackboneLink(kind, letterB, letterA, modifiedB, modifiedA, residueB, atomB, residueA, atomA);
-  if (residueB != residueA + 1 || modifiedA || modifiedB) return false;
+  if (static_cast<int64_t>(residueB) != static_cast<int64_t>(residueA) + 1 || modifiedA || modifiedB) return false;
   const std::string letters = kind == "protein" ? "ACDEFGHIKLMNPQRSTVWY" : kind == "rna" ? "ACGU" : kind == "dna" ? "ACGT" : "";
   if (letters.empty() || letters.find(letterA) == std::string::npos || letters.find(letterB) == std::string::npos) return false;
   return kind == "protein" ? atomA == "C" && atomB == "N" : atomA == "O3'" && atomB == "P";
@@ -863,6 +870,8 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
       refuse(where + ": " + u + " is not a field of this entry - AlphaFold 3 takes " + a);
     }
   };
+  std::vector<std::vector<JobTemplate>> stagedLifted;
+  std::vector<Json*> liftedBodies;
   if (lifted != nullptr) {          // af3/export-model.mjs: jobTemplates, then `delete body.templates`
     Json* first = parsed.isArray() ? (parsed.a.empty() ? nullptr : &parsed.a[0]) : &parsed;
     Json* seqs = nullptr;
@@ -902,7 +911,7 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
             checkKeys(t, std::initializer_list<std::string_view>{"mmcif", "mmcifPath", "queryIndices", "templateIndices", "coordinateTarget"}, where);
             const Json* mmcif = t.get("mmcif");
             if (mmcif == nullptr || !mmcif->isString() || trimWs(mmcif->s).empty())
-              throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy) + ": give the mmCIF inline");
+              refuse("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy) + ": give the mmCIF inline");
             const Json* q = t.get("queryIndices");
             const Json* ti = t.get("templateIndices");
             // AlphaFold < 3.0.4's empty map, templateIndices: null, reads as [] (alphafold3 2546145)
@@ -910,29 +919,29 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
             if (ti != nullptr && ti->kind == Json::Null && q != nullptr && q->isArray() && q->a.empty()) ti = &emptyIndices;
             const bool hasIndices = !Json::absent(q) || !Json::absent(ti);
             if (hasIndices && (Json::absent(q) || Json::absent(ti) || !q->isArray() || !ti->isArray() || q->a.size() != ti->a.size()))
-              throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
-                                       + ": queryIndices and templateIndices are two lists of one length");
+              refuse("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
+                     + ": queryIndices and templateIndices are two lists of one length");
             JobTemplate jt;
             jt.text = mmcif->s; jt.chain = polymerCopy; jt.label = "job template " + std::to_string(k);
             if (const Json* target = t.get("coordinateTarget"); !Json::absent(target)) {
-              if (target->kind != Json::Bool) throw std::runtime_error("coordinateTarget must be boolean");
+              if (target->kind != Json::Bool) refuse("coordinateTarget must be boolean");
               jt.coordinateTarget = target->b;
             }
             if (hasIndices) {
               for (const Json* idxList : {q, ti})
                 for (const Json& v : idxList->a)
                   if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0 || v.n > (double)INT32_MAX)
-                    throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
-                                             + ": queryIndices and templateIndices hold whole numbers from 0");
+                    refuse("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
+                           + ": queryIndices and templateIndices hold whole numbers from 0");
               jt.hasMapping = true;
               for (size_t i = 0; i < q->a.size(); ++i) jt.mapping.push_back({(int)q->a[i].n, (int)ti->a[i].n});
             }
-            if (lifted->size() <= k) lifted->resize(k + 1);
-            (*lifted)[k].push_back(std::move(jt));
+            if (stagedLifted.size() <= k) stagedLifted.resize(k + 1);
+            stagedLifted[k].push_back(std::move(jt));
           }
         advancePolymerCopy(1);
       }
-      body.o.erase(std::remove_if(body.o.begin(), body.o.end(), [](auto& kv) { return kv.first == "templates"; }), body.o.end());
+      liftedBodies.push_back(&body);
     }
   }
   std::vector<Json*> jobs;
@@ -1129,7 +1138,7 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
       //  true asks for the search)
       if (!Json::absent(ust) && ust->kind != Json::Bool) refuse(where + ": useStructureTemplate is true or false");
       if (ust != nullptr && ust->kind == Json::Bool && ust->b) e.templ = EntityTemplate{"search"};
-      else if (const Json* t = body.get("templates"); !Json::absent(t)) {
+      else if (lifted == nullptr) if (const Json* t = body.get("templates"); !Json::absent(t)) {
         // readTemplates
         if (!t->isArray()) refuse(where + ": templates is not a list");
         if (t->a.size() > 1) refuse(where + ": " + std::to_string(t->a.size()) + " templates, and this page takes one per chain");
@@ -1246,21 +1255,33 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
     }
     asymOfId.push_back({id, asym});
   };
+  auto addAsym = [](int& count, int delta) {
+    if (delta < 0 || delta > INT_MAX - count) refuse("too many chains in this job");
+    count += delta;
+  };
   int polymerChains = 0;
   for (auto& e : out.entities) {
     if (e.type == "ligand" || e.type == "smiles") continue;
-    for (auto& id : e.ids) setAsym(id, polymerChains++);
-    if (e.ids.empty()) polymerChains += checkedInt(e.copies, 1, 10000, "At most 10,000 copies");
+    for (auto& id : e.ids) {
+      if (polymerChains == INT_MAX) refuse("too many chains in this job");
+      setAsym(id, polymerChains++);
+    }
+    if (e.ids.empty()) addAsym(polymerChains, checkedInt(e.copies, 1, 10000, "At most 10,000 copies"));
   }
   int ligandAt = polymerChains;
   std::unordered_map<std::string, int> residuesMap;   // (a ligand chain's components: one for a SMILES, one a code)
   residuesMap.reserve(out.entities.size());
   for (auto& e : out.entities) {
     if (e.type != "ligand" && e.type != "smiles") continue;
-    const int residues = e.type == "smiles" ? 1 : 1 + (int)std::count(e.value.begin(), e.value.end(), ',');
+    const size_t commaCount = e.type == "smiles" ? 0u : static_cast<size_t>(std::count(e.value.begin(), e.value.end(), ','));
+    if (commaCount >= static_cast<size_t>(INT_MAX)) refuse("ligand chain has too many components");
+    const int residues = 1 + static_cast<int>(commaCount);
     for (auto& id : e.ids) residuesMap[id] = residues;
-    for (auto& id : e.ids) setAsym(id, ligandAt++);
-    if (e.ids.empty()) ligandAt += checkedInt(e.copies, 1, 10000, "At most 10,000 copies");
+    for (auto& id : e.ids) {
+      if (ligandAt == INT_MAX) refuse("too many chains in this job");
+      setAsym(id, ligandAt++);
+    }
+    if (e.ids.empty()) addAsym(ligandAt, checkedInt(e.copies, 1, 10000, "At most 10,000 copies"));
   }
   struct Pair { int fromAsym, fromResidue; std::string fromAtom; int toAsym, toResidue; std::string toAtom; int order = 1, metalcOrder = 1; };
   std::vector<Pair> bonds;
@@ -1277,8 +1298,9 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
       const Json& pair = pairs->a[index];
       if (!pair.isArray() || pair.a.size() != 2) refuse(where + ": a bond is two atoms");
       auto end = [&](const Json& side, const char* which, int& asym, int& residue, std::string& atom) {
-        if (!side.isArray() || side.a.size() != 3) refuse(where + " " + which + ": an atom is [chain, residue, atom]");
-        std::string chain = jsString(&side.a[0]);
+        if (!side.isArray() || side.a.size() != 3 || !side.a[0].isString() || !side.a[2].isString() || trimWs(side.a[2].s).empty())
+          refuse(where + " " + which + ": an atom is [chain, residue, atom]");
+        const std::string& chain = side.a[0].s;
         auto ait = asymMap.find(chain);
         if (ait == asymMap.end()) {
           std::string have;
@@ -1293,7 +1315,7 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
         if (rit != residuesMap.end() && r.n > rit->second)
           refuse(where + " " + which + ": Invalid residue ID(s) in bond - ligand " + chain + " has " + std::to_string(rit->second)
                  + " residue" + (rit->second == 1 ? "" : "s") + ", not " + jsString(&r));
-        asym = found; residue = (int)r.n; atom = jsString(&side.a[2]);
+        asym = found; residue = (int)r.n; atom = side.a[2].s;
       };
       Pair p;
       end(pair.a[0], "from", p.fromAsym, p.fromResidue, p.fromAtom);
@@ -1330,8 +1352,11 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
     else list.push_back(seeds);
     if (list.size() > 1) out.notes.push_back(std::to_string(list.size()) + " seeds in the file; folding the first");
     if (!list.empty()) {
-      double first = jsToNumber(list[0]);
-      if (!std::isfinite(first) || first < 0) refuse("seed " + jsString(list[0]));
+      // A seed may be written as numeric text ("42", as FoldBench jobs do), but booleans/null/empty/arrays are not seeds.
+      const Json* firstVal = list[0];
+      const double first = firstVal->isNumber() ? firstVal->n
+                         : (firstVal->isString() && !trimWs(firstVal->s).empty() ? jsToNumber(firstVal) : NAN);
+      if (!std::isfinite(first) || first < 0) refuse("seed " + jsString(firstVal));
       out.hasSeed = true;
       out.seed = std::floor(first);
     }
@@ -1507,6 +1532,13 @@ LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>
     for (unsigned char c : u->s) if (!std::isspace(c)) { blank = false; break; }
     if (!blank) out.userCcd = u->s;
   }
+  if (lifted != nullptr && !stagedLifted.empty()) {
+    if (lifted->size() < stagedLifted.size()) lifted->resize(stagedLifted.size());
+    for (size_t k = 0; k < stagedLifted.size(); ++k)
+      for (auto& jt : stagedLifted[k]) (*lifted)[k].push_back(std::move(jt));
+  }
+  for (Json* b : liftedBodies)
+    b->o.erase(std::remove_if(b->o.begin(), b->o.end(), [](auto& kv) { return kv.first == "templates"; }), b->o.end());
   return out;
 }
 #else
