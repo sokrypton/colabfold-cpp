@@ -1145,6 +1145,12 @@ inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
   if (err) std::rethrow_exception(err);
 }
 
+// a * b for a table or reservation size, refused rather than wrapped.
+inline size_t checkedMulSize(size_t a, size_t b, const char* what) {
+  if (a > 0 && b > SIZE_MAX / a) throw std::overflow_error(what);
+  return a * b;
+}
+
 struct BijectiveAlignedSet {
   struct Slot {
     uint32_t tag = 0;         // non-zero upper 32 bits of 64-bit hash (1 if upper 32 bits == 0)
@@ -1163,15 +1169,18 @@ struct BijectiveAlignedSet {
   }
 
   void init(size_t estEntries) {
+    if (estEntries > (SIZE_MAX >> 2)) throw std::overflow_error("BijectiveAlignedSet::init: capacity overflow");
     size_t cap = 64;
-    const size_t need = estEntries > (SIZE_MAX >> 2) ? (estEntries + 1) : (estEntries * 2);
-    while (cap < need && cap <= (SIZE_MAX >> 1)) cap <<= 1;
+    const size_t need = estEntries * 2;
+    while (cap < need) cap <<= 1;
     slots.assign(cap, Slot{});
     mask = cap - 1;
     count = 0;
   }
 
   void rehash(const std::vector<CompactRow>& rows) {
+    if (slots.empty() || slots.size() > (SIZE_MAX >> 1))
+      throw std::overflow_error("BijectiveAlignedSet::rehash: capacity overflow");
     const size_t newCap = slots.size() * 2;
     const size_t newMask = newCap - 1;
     std::vector<Slot> next(newCap);
@@ -1195,7 +1204,8 @@ struct BijectiveAlignedSet {
   // Returns slot index in `slots` if absent (caller must insert after validating), or SIZE_MAX if duplicate.
   size_t findOrPrepare(uint64_t h, const char* alignedData, const uint8_t* codeData, size_t len,
                        uint8_t hasAlias, bool hasInvalid, const std::vector<CompactRow>& rows, size_t width) {
-    if ((count + 1) * 2 > slots.size()) rehash(rows);
+    if (slots.empty()) throw std::runtime_error("BijectiveAlignedSet::findOrPrepare: uninitialized");
+    if (count >= slots.size() / 2) rehash(rows);
     const uint32_t tag = makeTag(h);
     size_t idx = (size_t)h & mask;
     while (slots[idx].tag) {
@@ -1218,6 +1228,9 @@ struct BijectiveAlignedSet {
   }
 
   void commit(size_t idx, uint64_t h, uint32_t rowIndex, const char* alignedData, size_t len, uint8_t hasAlias) {
+    // Slot::refAndFlag keeps 31 bits for the row (or alias) index.
+    if (rowIndex > (UINT32_MAX >> 1) || (hasAlias && aliasOffsets.size() > (UINT32_MAX >> 1)))
+      throw std::overflow_error("BijectiveAlignedSet::commit: index exceeds 31-bit slot encoding");
     const uint32_t tag = makeTag(h);
     if (!hasAlias) {
       slots[idx] = {tag, rowIndex << 1};
@@ -1300,6 +1313,7 @@ struct LabelTable {
   size_t mask = 0;
 
   explicit LabelTable(size_t initCap = 1024) {
+    if (initCap > (SIZE_MAX >> 1)) throw std::overflow_error("LabelTable: capacity overflow");
     size_t cap = 64;
     while (cap < initCap) cap <<= 1;
     slots.assign(cap, Slot{});
@@ -1308,6 +1322,8 @@ struct LabelTable {
   }
 
   void rehash() {
+    if (slots.empty() || slots.size() > (SIZE_MAX >> 1))
+      throw std::overflow_error("LabelTable::rehash: capacity overflow");
     size_t newCap = slots.size() * 2;
     size_t newMask = newCap - 1;
     std::vector<Slot> next(newCap);
@@ -1322,13 +1338,15 @@ struct LabelTable {
   }
 
   uint32_t intern(std::string_view sv) {
-    if ((views.size() + 1) * 2 > slots.size()) rehash();
+    if (views.size() >= slots.size() / 2) rehash();
     const uint64_t h = hashBytes(sv.data(), sv.size());
     size_t idx = (size_t)h & mask;
     while (slots[idx].hash) {
       if (slots[idx].hash == h && views[slots[idx].id] == sv) return slots[idx].id;
       idx = (idx + 1) & mask;
     }
+    // UINT32_MAX itself is find()'s "absent".
+    if (views.size() >= (size_t)UINT32_MAX) throw std::overflow_error("LabelTable::intern: id overflow");
     const uint32_t id = (uint32_t)views.size();
     views.push_back(sv);
     slots[idx] = {h, id};
@@ -1354,17 +1372,21 @@ struct CodeRowSet {
   size_t width = 0;
   std::vector<Slot> slots;
   size_t mask = 0;
+  size_t count = 0;
 
   void init(size_t w, size_t maxEntries) {
+    if (maxEntries > (SIZE_MAX >> 2)) throw std::overflow_error("CodeRowSet::init: capacity overflow");
     width = w;
     size_t cap = 64;
-    const size_t need = maxEntries > (SIZE_MAX >> 2) ? (maxEntries + 1) : (maxEntries * 2 + 1);
-    while (cap < need && cap <= (SIZE_MAX >> 1)) cap <<= 1;
+    const size_t need = maxEntries * 2 + 1;
+    while (cap < need) cap <<= 1;
     slots.assign(cap, Slot{});
     mask = cap - 1;
+    count = 0;
   }
 
   void insertPtrWithHash(const uint8_t* ptr, uint64_t h) {
+    if (slots.empty()) throw std::runtime_error("CodeRowSet::insertPtrWithHash: uninitialized");
     size_t idx = (size_t)h & mask;
     while (slots[idx].hash) {
       if (slots[idx].hash == h &&
@@ -1373,10 +1395,14 @@ struct CodeRowSet {
       }
       idx = (idx + 1) & mask;
     }
+    // The table never grows: keep one slot empty, or a probe for an absent row would never end.
+    if (count + 1 >= slots.size()) throw std::runtime_error("CodeRowSet::insertPtrWithHash: table full");
     slots[idx] = {h, ptr};
+    ++count;
   }
 
   bool containsWithHash(const uint8_t* ptr, uint64_t h) const noexcept {
+    if (slots.empty()) return false;
     size_t idx = (size_t)h & mask;
     while (slots[idx].hash) {
       if (slots[idx].hash == h &&
@@ -1612,7 +1638,8 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
         widths[c] = alignedLen;
         queryAligned[c].assign(alignedBuf.data(), alignedLen);
         if (alignedLen > 0) {
-          const size_t estRows = std::max<size_t>(16, total / (alignedLen + 32));
+          // (no more rows than the input has room for, so the product stays within total + alignedLen)
+          const size_t estRows = std::min(std::max<size_t>(16, total / (alignedLen + 32)), total / alignedLen + 1);
           seqCodeSlabs[c].reserve(estRows * alignedLen);
         }
       } else if (alignedLen != widths[c]) {
@@ -2219,7 +2246,8 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       std::vector<RawOccLong>().swap(rawOccLong[c]);
     }
     const size_t numLabels = labelTable.views.size();
-    std::vector<uint32_t> counts(numLabels * chains, 0);
+    std::vector<uint32_t> counts(
+        detail::checkedMulSize(numLabels, chains, "pairBySpecies: label count table size overflow"), 0);
     for (size_t c = 0; c < chains; ++c) {
       for (const auto& o : occ[c]) ++counts[(size_t)o.lid * chains + c];
     }
@@ -2242,8 +2270,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     const size_t numValid = validLids.size();
     std::vector<uint32_t> lidToVid(numLabels, UINT32_MAX);
     validGroups.resize(numValid);
-    grpBeg.assign(numValid * chains, 0);
-    grpCnt.assign(numValid * chains, 0);
+    const size_t grpCells = detail::checkedMulSize(numValid, chains, "pairBySpecies: label group table size overflow");
+    grpBeg.assign(grpCells, 0);
+    grpCnt.assign(grpCells, 0);
     for (size_t vid = 0; vid < numValid; ++vid) {
       const uint32_t lid = validLids[vid];
       lidToVid[lid] = (uint32_t)vid;
@@ -2314,7 +2343,8 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   }
 
   std::vector<std::vector<int>> bySpan(chains + 1);
-  for (size_t s = minNeededSpan; s <= chains; ++s) bySpan[s].reserve(spanPairs[s] * chains);
+  for (size_t s = minNeededSpan; s <= chains; ++s)
+    bySpan[s].reserve(detail::checkedMulSize(spanPairs[s], chains, "pairBySpecies: pair table size overflow"));
   bySpan[chains].resize(chains, 0);  // the query's pair
 
   const size_t numValid = validGroups.size();
@@ -2324,7 +2354,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     const uint32_t take = validGroups[vid].take;
     auto& bucket = bySpan[present];
     const size_t oldSz = bucket.size();
-    bucket.resize(oldSz + (size_t)take * chains, -1);
+    bucket.resize(oldSz + detail::checkedMulSize(take, chains, "pairBySpecies: pair table size overflow"), -1);
     const uint32_t* bRow = grpBeg.data() + vid * chains;
     const uint32_t* cRow = grpCnt.data() + vid * chains;
     for (size_t c = 0; c < chains; ++c) {
@@ -2341,7 +2371,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   }
 
   std::vector<int> cropped;
-  cropped.reserve(croppedPairs * chains);
+  cropped.reserve(detail::checkedMulSize(croppedPairs, chains, "pairBySpecies: cropped pair table size overflow"));
   struct ProdIdx {
     long long prod;
     uint32_t idx;
