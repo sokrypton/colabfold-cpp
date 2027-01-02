@@ -11,7 +11,9 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +27,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -274,23 +277,25 @@ inline void evalStrip16_64(const uint8_t* row, int len, const uint64_t* maskTabl
 inline int argmaxBitplanes64(const uint64_t* planes, int nPlanes, uint64_t validMask,
                              int& outScore, uint64_t& outMask) noexcept {
   uint64_t alive = validMask;
-  int score = 0;
+  uint32_t score = 0;
   for (int b = nPlanes - 1; b >= 0; --b) {
     const uint64_t cand = alive & planes[b];
     if (cand) {
       alive = cand;
-      score |= (1 << b);
+      if (b < 32) score |= (1u << (unsigned)b);
     }
   }
-  outScore = score;
+  outScore = static_cast<int>(score);
   outMask = alive;
   return alive ? ctz64(alive) : 0;
 }
 
 inline uint64_t eqBitplanes64(const uint64_t* planes, int nPlanes, uint64_t validMask, int target) noexcept {
   uint64_t eq = validMask;
+  const uint32_t utarget = static_cast<uint32_t>(target);
   for (int b = 0; b < nPlanes && eq; ++b) {
-    eq &= ((target >> b) & 1) ? planes[b] : ~planes[b];
+    const bool bit = (b < 32) && (((utarget >> (unsigned)b) & 1u) != 0u);
+    eq &= bit ? planes[b] : ~planes[b];
   }
   return eq;
 }
@@ -393,15 +398,15 @@ inline int argmaxBitplanes256(const uint64_t* planesU64, int nPlanes, const uint
                               int& outScore, uint64_t outMask[4]) noexcept {
   const __m256i* planes = reinterpret_cast<const __m256i*>(planesU64);
   __m256i alive = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(validU64));
-  int score = 0;
+  uint32_t score = 0;
   for (int b = nPlanes - 1; b >= 0; --b) {
     const __m256i cand = _mm256_and_si256(alive, planes[b]);
     if (!_mm256_testz_si256(cand, cand)) {
       alive = cand;
-      score |= (1 << b);
+      if (b < 32) score |= (1u << (unsigned)b);
     }
   }
-  outScore = score;
+  outScore = static_cast<int>(score);
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(outMask), alive);
   for (int w = 0; w < 4; ++w) {
     if (outMask[w]) return w * 64 + ctz64(outMask[w]);
@@ -415,9 +420,11 @@ inline void eqBitplanes256(const uint64_t* planesU64, int nPlanes, const uint64_
   const __m256i* planes = reinterpret_cast<const __m256i*>(planesU64);
   const __m256i allOnes = _mm256_set1_epi64x(-1LL);
   __m256i eq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(validU64));
+  const uint32_t utarget = static_cast<uint32_t>(target);
   for (int b = 0; b < nPlanes; ++b) {
     if (_mm256_testz_si256(eq, eq)) break;
-    const __m256i want = ((target >> b) & 1) ? planes[b] : _mm256_andnot_si256(planes[b], allOnes);
+    const bool bit = (b < 32) && (((utarget >> (unsigned)b) & 1u) != 0u);
+    const __m256i want = bit ? planes[b] : _mm256_andnot_si256(planes[b], allOnes);
     eq = _mm256_and_si256(eq, want);
   }
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(outMask), eq);
@@ -816,15 +823,15 @@ inline int argmaxBitplanes512(const uint64_t* planesU64, int nPlanes, const uint
                               int& outScore, uint64_t outMask[8]) noexcept {
   const __m512i* planes = reinterpret_cast<const __m512i*>(planesU64);
   __m512i alive = _mm512_loadu_si512(validU64);
-  int score = 0;
+  uint32_t score = 0;
   for (int b = nPlanes - 1; b >= 0; --b) {
     const __m512i p = planes[b];
     if (_mm512_test_epi64_mask(alive, p) != 0) {
       alive = _mm512_and_si512(alive, p);
-      score |= (1 << b);
+      if (b < 32) score |= (1u << (unsigned)b);
     }
   }
-  outScore = score;
+  outScore = static_cast<int>(score);
   _mm512_storeu_si512(outMask, alive);
   for (int w = 0; w < 8; ++w) {
     if (outMask[w]) return w * 64 + ctz64(outMask[w]);
@@ -837,9 +844,11 @@ inline void eqBitplanes512(const uint64_t* planesU64, int nPlanes, const uint64_
                            int target, uint64_t outMask[8]) noexcept {
   const __m512i* planes = reinterpret_cast<const __m512i*>(planesU64);
   __m512i eq = _mm512_loadu_si512(validU64);
+  const uint32_t utarget = static_cast<uint32_t>(target);
   for (int b = 0; b < nPlanes; ++b) {
     if (_mm512_test_epi64_mask(eq, eq) == 0) break;
-    eq = ((target >> b) & 1) ? _mm512_and_si512(eq, planes[b]) : _mm512_andnot_si512(planes[b], eq);
+    const bool bit = (b < 32) && (((utarget >> (unsigned)b) & 1u) != 0u);
+    eq = bit ? _mm512_and_si512(eq, planes[b]) : _mm512_andnot_si512(planes[b], eq);
   }
   _mm512_storeu_si512(outMask, eq);
 }
@@ -956,15 +965,15 @@ inline void evalStrip128Neon(const uint8_t* row, int len, const uint64_t* maskTa
 inline int argmaxBitplanes128Neon(const uint64_t* planesU64, int nPlanes, const uint64_t validU64[2],
                                   int& outScore, uint64_t outMask[2]) noexcept {
   uint64x2_t alive = vld1q_u64(validU64);
-  int score = 0;
+  uint32_t score = 0;
   for (int b = nPlanes - 1; b >= 0; --b) {
     const uint64x2_t cand = vandq_u64(alive, vld1q_u64(planesU64 + (size_t)b * 2));
     if (nonZero128Neon(cand)) {
       alive = cand;
-      score |= (1 << b);
+      if (b < 32) score |= (1u << (unsigned)b);
     }
   }
-  outScore = score;
+  outScore = static_cast<int>(score);
   vst1q_u64(outMask, alive);
   if (outMask[0]) return ctz64(outMask[0]);
   if (outMask[1]) return 64 + ctz64(outMask[1]);
@@ -974,10 +983,12 @@ inline int argmaxBitplanes128Neon(const uint64_t* planesU64, int nPlanes, const 
 inline void eqBitplanes128Neon(const uint64_t* planesU64, int nPlanes, const uint64_t validU64[2],
                                int target, uint64_t outMask[2]) noexcept {
   uint64x2_t eq = vld1q_u64(validU64);
+  const uint32_t utarget = static_cast<uint32_t>(target);
   for (int b = 0; b < nPlanes; ++b) {
     if (!nonZero128Neon(eq)) break;
     const uint64x2_t p = vld1q_u64(planesU64 + (size_t)b * 2);
-    eq = ((target >> b) & 1) ? vandq_u64(eq, p) : vbicq_u64(eq, p);
+    const bool bit = (b < 32) && (((utarget >> (unsigned)b) & 1u) != 0u);
+    eq = bit ? vandq_u64(eq, p) : vbicq_u64(eq, p);
   }
   vst1q_u64(outMask, eq);
 }
@@ -1372,6 +1383,7 @@ inline void accumDenseBatch4Scalar(int members, int w, bool packed, int r0, int 
 }
 
 inline void fillFloatVal(float* dst, size_t n, float val, bool useAvx2) noexcept {
+  if (n == 0) return;
   if (val == 0.0f) {
     std::memset(dst, 0, n * sizeof(float));
     return;
@@ -1492,6 +1504,79 @@ struct DelStore {
     return (float)dv;
   }
 };
+
+// Overflow-safe check for ColabFold's "#<lengths>\t<copies>" complex header (replaces sscanf("%d")).
+inline bool isColabFoldComplexA3mHeader(std::string_view a3m) noexcept {
+  if (a3m.empty() || a3m[0] != '#') return false;
+  size_t pos = 1;
+  auto parseSignedDec = [&](int64_t& outVal, bool& overflowPos) -> bool {
+    while (pos < a3m.size() && std::isspace(static_cast<unsigned char>(a3m[pos]))) ++pos;
+    if (pos >= a3m.size()) return false;
+    bool neg = false;
+    if (a3m[pos] == '+' || a3m[pos] == '-') {
+      neg = (a3m[pos] == '-');
+      ++pos;
+    }
+    if (pos >= a3m.size() || !std::isdigit(static_cast<unsigned char>(a3m[pos]))) return false;
+    uint64_t acc = 0;
+    bool ov = false;
+    while (pos < a3m.size() && std::isdigit(static_cast<unsigned char>(a3m[pos]))) {
+      const unsigned d = static_cast<unsigned>(a3m[pos] - '0');
+      if (acc > (static_cast<uint64_t>(INT64_MAX) - d) / 10u) ov = true;
+      else acc = acc * 10u + d;
+      ++pos;
+    }
+    overflowPos = ov && !neg;
+    if (ov) outVal = neg ? INT64_MIN : INT64_MAX;
+    else outVal = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+    return true;
+  };
+  int64_t length = 0;
+  bool lengthOv = false;
+  if (!parseSignedDec(length, lengthOv)) return false;
+  if (pos >= a3m.size()) return false;
+  const char next = a3m[pos++];
+  if (next != ',' && next != '\t') return false;
+  int64_t copies = 0;
+  bool copiesOv = false;
+  if (!parseSignedDec(copies, copiesOv)) return false;
+  return next == ',' || (next == '\t' && (copiesOv || copies > 1));
+}
+
+inline void applyAf2ResidueNumbering(const std::vector<std::string>& chains,
+                                     const ResidueNumbering& numbering,
+                                     std::vector<int>& residueIndex,
+                                     std::vector<int>& outputResidueIndex) {
+  size_t at = 0;
+  for (size_t chain = 0; chain < chains.size(); ++chain) {
+    if (chain >= static_cast<size_t>(INT_MAX))
+      throw std::runtime_error("AlphaFold 2: chain count exceeds int range");
+    const int asym = static_cast<int>(chain) + 1;
+    auto model = numbering.model.find(asym), output = numbering.output.find(asym);
+    if (model != numbering.model.end() && model->second.size() != chains[chain].size())
+      throw std::runtime_error("modelResidueNumbering length differs from sequence");
+    if (output != numbering.output.end() && output->second.size() != chains[chain].size())
+      throw std::runtime_error("residueNumbering length differs from sequence");
+    if (at > residueIndex.size() || chains[chain].size() > residueIndex.size() - at)
+      throw std::runtime_error("AlphaFold 2: residue numbering exceeds alignment length");
+    for (size_t local = 0; local < chains[chain].size(); ++local, ++at) {
+      if (model != numbering.model.end()) {
+        const int m = model->second[local];
+        if (m == INT_MIN) throw std::runtime_error("modelResidueNumbering value out of int range");
+        residueIndex[at] = m - 1;
+      }
+      if (output == numbering.output.end()) {
+        if (local > static_cast<size_t>(INT_MAX))
+          throw std::runtime_error("AlphaFold 2: chain length exceeds int range");
+        outputResidueIndex.push_back(static_cast<int>(local));
+      } else {
+        const int oNum = output->second[local];
+        if (oNum == INT_MIN) throw std::runtime_error("residueNumbering value out of int range");
+        outputResidueIndex.push_back(oNum - 1);
+      }
+    }
+  }
+}
 
 }  // namespace af2_detail
 
@@ -1828,8 +1913,10 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
       const int extN = std::min(poolN, o.maxExtra);
       p.extras.assign(p.pool.begin(), p.pool.begin() + extN);
       p.centerCodes.resize(p.centers.size() * (size_t)length);
-      for (size_t c = 0; c < p.centers.size(); ++c)
-        std::memcpy(p.centerCodes.data() + c * (size_t)length, encBase + (size_t)p.centers[c] * (size_t)length, (size_t)length);
+      if (length > 0) {
+        for (size_t c = 0; c < p.centers.size(); ++c)
+          std::memcpy(p.centerCodes.data() + c * (size_t)length, encBase + (size_t)p.centers[c] * (size_t)length, (size_t)length);
+      }
       if (maskThresh != 0ULL) {
         const size_t totalCodes = p.centerCodes.size();
         uint8_t* cc = p.centerCodes.data();
@@ -2236,7 +2323,7 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
           std::memset(prof16, 0, (size_t)w * 32 * sizeof(uint16_t));
           for (int k = 0; k < w; ++k) prof16[k][cCodes[r0 + k]] = 1;
         } else {
-          std::memset(profF.data(), 0, (size_t)w * 32 * sizeof(float));
+          if (w > 0 && !profF.empty()) std::memset(profF.data(), 0, (size_t)w * 32 * sizeof(float));
           for (int k = 0; k < w; ++k) profF[(size_t)k * 32 + cCodes[r0 + k]] = 1.0f;
         }
         if (useIntDel) {
@@ -2901,7 +2988,7 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
           const int e0 = (int)(rb * RBLK);
           const int e1 = std::min(members, e0 + RBLK);
           const int rn = e1 - e0;
-          if (packRows) {
+          if (packRows && length > 0) {
             for (int i = 0; i < rn; ++i)
               std::memcpy(wb.rowPack.data() + (size_t)i * (size_t)length,
                           encBase + (size_t)p.pool[e0 + i] * (size_t)length, (size_t)length);
@@ -2911,7 +2998,8 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
             uint64_t validU64[8] = {0};
             for (int w = 0; w < wordsPerMask; ++w)
               validU64[w] = af2_detail::lowBitsMask64(centres - w * 64);
-            std::memset(wb.planeBuf.data(), 0, (size_t)rn * rowPlaneStride * sizeof(uint64_t));
+            if (const size_t nBytes = (size_t)rn * rowPlaneStride * sizeof(uint64_t); nBytes > 0)
+              std::memset(wb.planeBuf.data(), 0, nBytes);
             evalBlockStrips(packRows ? wb.rowPack.data() : encBase, (size_t)length, e0, rn, packRows,
                             maskTable.data(), wb.planeBuf.data(), rowPlaneStride);
             for (int i = 0; i < rn; ++i) {
@@ -2961,7 +3049,8 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
             for (int w = 0; w < wordsPerMask; ++w)
               validU64[w] = af2_detail::lowBitsMask64(blkSize - w * 64);
 
-            std::memset(wb.planeBuf.data(), 0, (size_t)rn * rowPlaneStride * sizeof(uint64_t));
+            if (const size_t nBytes = (size_t)rn * rowPlaneStride * sizeof(uint64_t); nBytes > 0)
+              std::memset(wb.planeBuf.data(), 0, nBytes);
             const uint64_t* const blkMask = maskTable.data() + (size_t)blk * blockStrideU64;
             evalBlockStrips(packRows ? wb.rowPack.data() : encBase, (size_t)length, e0, rn, packRows,
                             blkMask, wb.planeBuf.data(), rowPlaneStride);
@@ -3054,7 +3143,8 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
             const int e0 = (int)(rb * RBLK);
             const int e1 = std::min(members, e0 + RBLK);
             const int rn = e1 - e0;
-            std::memset(wb.planeBuf.data(), 0, (size_t)rn * rowPlaneStride * sizeof(uint64_t));
+            if (const size_t nBytes = (size_t)rn * rowPlaneStride * sizeof(uint64_t); nBytes > 0)
+              std::memset(wb.planeBuf.data(), 0, nBytes);
             evalBlockStrips(encBase, (size_t)length, e0, rn, false, blkMask, wb.planeBuf.data(), rowPlaneStride);
             for (int i = 0; i < rn; ++i) {
               const int e = e0 + i;
@@ -3257,9 +3347,9 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
             auto packRowsStrip = [&](size_t eLo, size_t eHi, size_t) {
               for (size_t e = eLo; e < eHi; ++e) {
                 const int row = p.pool[e];
-                std::memcpy(stripEnc.data() + e * (size_t)w, encBase + (size_t)row * (size_t)length + r0, (size_t)w);
+                if (w > 0) std::memcpy(stripEnc.data() + e * (size_t)w, encBase + (size_t)row * (size_t)length + r0, (size_t)w);
                 const int dRow = delRowOf(row);
-                std::memcpy(stripDel.data() + e * (size_t)w, delBasePtr + (size_t)dRow * (size_t)length + r0, (size_t)w);
+                if (w > 0) std::memcpy(stripDel.data() + e * (size_t)w, delBasePtr + (size_t)dRow * (size_t)length + r0, (size_t)w);
                 if (delStore.hasOverflow) stripOv[e] = delStore.rowOv(dRow) ? 1 : 0;
               }
             };
@@ -3600,12 +3690,20 @@ inline void checkAf2Bonds(const Expanded& request, const Json& job) {
   for (const auto& bond : request.bonds) {
     auto from = bond.from, to = bond.to;
     if (from.residue > to.residue) std::swap(from, to);
-    if (from.asym != to.asym || to.residue != from.residue + 1
+    if (from.asym != to.asym || from.asym < 0 || from.residue < 1
+        || static_cast<int64_t>(to.residue) != static_cast<int64_t>(from.residue) + 1
         || !from.hasAtom || !to.hasAtom || upper(from.atom) != "C" || upper(to.atom) != "N")
       throw std::runtime_error("AlphaFold 2 supports only adjacent peptide bonds in structural topology");
+    if (from.asym == INT_MAX) continue;
     auto numbers = model.find(from.asym + 1);
-    if (numbers != model.end() && numbers->second.at(to.residue - 1) != numbers->second.at(from.residue - 1) + 1)
-      throw std::runtime_error("AlphaFold 2 structural bond crosses a model residue numbering gap");
+    if (numbers != model.end()) {
+      const size_t fromIdx = static_cast<size_t>(from.residue - 1);
+      const size_t toIdx = static_cast<size_t>(to.residue - 1);
+      if (toIdx >= numbers->second.size())
+        throw std::runtime_error("AlphaFold 2 structural bond residue exceeds modelResidueNumbering length");
+      if (static_cast<int64_t>(numbers->second[toIdx]) != static_cast<int64_t>(numbers->second[fromIdx]) + 1)
+        throw std::runtime_error("AlphaFold 2 structural bond crosses a model residue numbering gap");
+    }
   }
 }
 
@@ -3790,8 +3888,7 @@ LF_PART_FN(4) Af2Export exportAf2(const Args& args)
     } else if (!a3mPath.empty()) {
       a3m = readAlignment(a3mPath);
       // ColabFold's "#<lengths>\t<copies>" line is all that tells its complex's alignment from one chain's
-      int length = 0, copies = 1; char next = 0;
-      if (chains.empty() && sscanf(a3m.c_str(), "#%d%c%d", &length, &next, &copies) == 3 && (next == ',' || (next == '\t' && copies > 1)))
+      if (chains.empty() && af2_detail::isColabFoldComplexA3mHeader(a3m))
         throw std::runtime_error("this is a ColabFold complex's alignment: add --sequence=<A>:<B> to name its chains (if a chain has "
                                  "several copies, also give one alignment per copy: --a3m=a.a3m,a.a3m)");
     } else if (chains.size() == 1) {
@@ -3846,14 +3943,7 @@ LF_PART_FN(4) Af2Export exportAf2(const Args& args)
   const auto numbering = jobDoc ? readResidueNumbering(*jobDoc, args) : ResidueNumbering{};
   jobDoc.reset();
   std::vector<int> outputResidueIndex;
-  int at = 0;
-  for (size_t chain = 0; chain < chains.size(); ++chain) {
-    auto model = numbering.model.find((int)chain + 1), output = numbering.output.find((int)chain + 1);
-    for (size_t local = 0; local < chains[chain].size(); ++local, ++at) {
-      if (model != numbering.model.end()) F.residueIndex.at(at) = model->second.at(local) - 1;
-      outputResidueIndex.push_back(output == numbering.output.end() ? (int)local : output->second.at(local) - 1);
-    }
-  }
+  af2_detail::applyAf2ResidueNumbering(chains, numbering, F.residueIndex, outputResidueIndex);
   int L = F.length;
   Entries& E = out.entries;
   E.i("aatype", F.aatype);
