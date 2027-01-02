@@ -2748,7 +2748,8 @@ LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
   }
   auto& resids = useFastConf ? fastDoc.fieldJson("token_res_ids") : field(fullDom, "token_res_ids");
   if (!resids.isArray() || resids.a.size() != tokens.a.size()) throw std::runtime_error("Token residue identities have the wrong length");
-  if (!af2(model) && model != "bioemu2") {
+  // ESMFold2 already writes the authored numbers from pdb.template into token_res_ids.
+  if (!af2(model) && !ef2(model) && model != "bioemu2") {
     const auto* byChainModel = job.get("modelResidueNumbering");
     const auto* byChainOut = job.get("residueNumbering");
     struct ChainNumCache {
