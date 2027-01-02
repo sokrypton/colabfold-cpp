@@ -19,6 +19,13 @@
 #include "featurise.h"
 #include "chai_pool.h"
 
+#if !LF_CHAI_X86_AVX512 || !LF_SIMD_X86_AVX512_CAPABLE || defined(__CUDACC__)
+#undef LF_CHAI_MSA_AVX512
+#define LF_CHAI_MSA_AVX512 0
+#elif !defined(LF_CHAI_MSA_AVX512)
+#define LF_CHAI_MSA_AVX512 1
+#endif
+
 #if defined(__aarch64__) && !defined(__CUDACC__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #define LF_CHAI_ARM64_NEON 1
 #include <arm_neon.h>
@@ -58,9 +65,42 @@ inline const std::array<int8_t, 256>& chaiAaLut2() {
   return LUT;
 }
 
+// 64-byte VPERMB LUT indexed by (ch & 0x3F): 'A'..'Z' (0x41..0x5A -> 1..26) and '-' (0x2D -> 45) are disjoint.
+inline constexpr std::array<uint8_t, 64> makeChaiVpermbLut64() noexcept {
+  std::array<uint8_t, 64> t{};
+  for (int i = 0; i < 64; ++i) t[(size_t)i] = 20;
+  constexpr char kProt[21] = "ARNDCQEGHILKMFPSTWYV";
+  for (int i = 0; i < 20; ++i) t[(size_t)((unsigned char)kProt[i] & 0x3Fu)] = (uint8_t)i;
+  t[(size_t)((unsigned char)'-' & 0x3Fu)] = (uint8_t)MSA_GAP;
+  return t;
+}
+alignas(64) inline constexpr std::array<uint8_t, 64> CHAI_VPERMB_LUT64 = makeChaiVpermbLut64();
+
+inline void chaiAccumDelTileScalar(const uint8_t* delBase, const int* keptPtr, size_t nKeptSz,
+                                   size_t w, int k0, int len, int64_t* tileDel) noexcept {
+  if (len <= 0) return;
+  std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
+  if (nKeptSz == 0) return;
+  uint16_t accDel[64];
+  for (int base = 0; base < len; base += 64) {
+    const int chunk = std::min(64, len - base);
+    for (size_t ri = 0; ri < nKeptSz; ) {
+      // Batch <= 255 rows in uint16_t (max 255*255 = 65025 < 65535) so compilers auto-vectorize cleanly.
+      const size_t batchEnd = std::min(nKeptSz, ri + (size_t)255);
+      std::memset(accDel, 0, (size_t)chunk * sizeof(uint16_t));
+      for (; ri < batchEnd; ++ri) {
+        const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + base);
+        for (int kk = 0; kk < chunk; ++kk) accDel[kk] = (uint16_t)(accDel[kk] + dRow[kk]);
+      }
+      for (int kk = 0; kk < chunk; ++kk) tileDel[base + kk] += (int64_t)accDel[kk];
+    }
+  }
+}
+
 #if LF_CHAI_X86_AVX2
 __attribute__((target("avx2")))
 inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+  if (width == 0) return;
   const int8_t* LUT = chaiAaLut().data();
   // Mapping for 'A'..'Z' (offset 0..25): ARNDCQEGHILKMFPSTWYV -> 0..19, B/J/O/U/X/Z -> 20.
   const __m256i vLutLo = _mm256_setr_epi8(
@@ -142,16 +182,14 @@ inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8
     const uint32_t leadMask = (1u << firstA) - 1u;
     const int totalLead = lower + chaiPopcnt32(lMask & leadMask);
     if (totalLead > 0) delOut[outStart] = (uint8_t)(totalLead > 255 ? 255 : totalLead);
-    uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~leadMask);
+    uint32_t inner = lMask & (((1u << lastA) - 1u) & ~leadMask);
     while (inner != 0u) {
       const int b = chaiCtz32(inner);
       const int nextA = chaiCtz32(aMask >> b) + b;
       const uint32_t runMask = (1u << nextA) - (1u << b);
       const int cnt = chaiPopcnt32(lMask & runMask);
-      if (cnt > 0) {
-        const size_t outIdx = outStart + (size_t)chaiPopcnt32(aMask & ((1u << nextA) - 1u));
-        delOut[outIdx] = (uint8_t)cnt;
-      }
+      const size_t outIdx = outStart + (size_t)chaiPopcnt32(aMask & ((1u << nextA) - 1u));
+      delOut[outIdx] = (uint8_t)cnt;
       inner &= ~((1u << nextA) - 1u);
     }
     const uint32_t trailMask = (lastA == 31) ? 0u : (~0u << (lastA + 1));
@@ -159,11 +197,10 @@ inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8
     out = outStart + outN;
     p += 32;
   }
-  while (p < end) {
+  while (p < end && out < width) {
     const unsigned char ch = *p++;
     const int8_t code = LUT[ch];
     if (code >= 0) {
-      if (out >= width) return;
       tokOut[out] = (uint8_t)code;
       delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
       ++out;
@@ -181,10 +218,12 @@ inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8
 __attribute__((target("avx2")))
 inline void chaiAccumDelTileAvx2(const uint8_t* delBase, const int* keptPtr, size_t nKeptSz,
                                  size_t w, int k0, int len, int64_t* tileDel) noexcept {
+  if (len <= 0) return;
+  std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
+  if (nKeptSz == 0) return;
   const __m256i vZero = _mm256_setzero_si256();
   int kk = 0;
   for (; kk + 32 <= len; kk += 32) {
-    for (int j = 0; j < 32; ++j) tileDel[kk + j] = 0;
     size_t ri = 0;
     while (ri < nKeptSz) {
       // Flush into int64_t every <= 16,000,000 rows so uint32_t sums (<= 4.08e9) can never overflow.
@@ -222,13 +261,509 @@ inline void chaiAccumDelTileAvx2(const uint8_t* delBase, const int* keptPtr, siz
       }
     }
   }
-  for (; kk < len; ++kk) {
-    uint64_t s = 0;
-    for (size_t ri = 0; ri < nKeptSz; ++ri) s += delBase[(size_t)keptPtr[ri] * w + (size_t)(k0 + kk)];
-    tileDel[kk] = (int64_t)s;
+  for (; kk + 16 <= len; kk += 16) {
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      __m256i sum0 = vZero, sum1 = vZero;
+      while (ri < outerEnd) {
+        const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+        __m256i acc = vZero;
+        for (; ri < batchEnd; ++ri) {
+          const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+          acc = _mm256_add_epi16(acc, _mm256_cvtepu8_epi16(
+              _mm_loadu_si128(reinterpret_cast<const __m128i*>(dRow))));
+        }
+        sum0 = _mm256_add_epi32(sum0, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(acc)));
+        sum1 = _mm256_add_epi32(sum1, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(acc, 1)));
+      }
+      alignas(32) uint32_t buf[16];
+      _mm256_store_si256(reinterpret_cast<__m256i*>(buf + 0), sum0);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(buf + 8), sum1);
+      for (int j = 0; j < 16; ++j) tileDel[kk + j] += (int64_t)buf[j];
+    }
+  }
+  if (kk < len) {
+    const int rem = len - kk;
+    uint16_t acc[16];
+    for (size_t ri = 0; ri < nKeptSz; ) {
+      const size_t batchEnd = std::min(nKeptSz, ri + (size_t)255);
+      std::memset(acc, 0, sizeof(acc));
+      for (; ri < batchEnd; ++ri) {
+        const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+        for (int j = 0; j < rem; ++j) acc[j] = (uint16_t)(acc[j] + dRow[j]);
+      }
+      for (int j = 0; j < rem; ++j) tileDel[kk + j] += (int64_t)acc[j];
+    }
   }
 }
+
+__attribute__((target("avx2")))
+inline void chaiAdd4CountsMod256Avx2(uint8_t* dst0, const uint8_t* s1,
+                                     const uint8_t* s2, const uint8_t* s3, size_t bytes) noexcept {
+  size_t off = 0;
+  for (; off + 32 <= bytes; off += 32) {
+    const __m256i a = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + off)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + off)));
+    const __m256i b = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + off)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + off)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + off), _mm256_add_epi8(a, b));
+  }
+  for (; off < bytes; ++off) dst0[off] = (uint8_t)(dst0[off] + s1[off] + s2[off] + s3[off]);
+}
 #endif
+
+#if LF_CHAI_MSA_AVX512
+inline bool chaiHasAvx512BwMsa() noexcept { return lf::detail::hasAvx512Bw(); }
+inline bool chaiHasAvx512Vbmi2() noexcept { return lf::detail::hasAvx512Vbmi2(); }
+
+// AVX-512BW (non-VBMI2) 64-byte tokeniser fallback using VPSHUFB + 8x8-byte PSHUFB compaction.
+__attribute__((target("avx512f,avx512bw,popcnt")))
+inline void chaiTokeniseExactBytesAvx512Bw(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+  if (width == 0) return;
+  const int8_t* LUT = chaiAaLut().data();
+  const __m128i lutLo128 = _mm_setr_epi8(0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14);
+  const __m128i lutHi128 = _mm_setr_epi8(5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20);
+  const __m512i vLutLo = _mm512_broadcast_i32x4(lutLo128);
+  const __m512i vLutHi = _mm512_broadcast_i32x4(lutHi128);
+  const __m512i vA = _mm512_set1_epi8('A');
+  const __m512i va = _mm512_set1_epi8('a');
+  const __m512i v26 = _mm512_set1_epi8(26);
+  const __m512i v15 = _mm512_set1_epi8(15);
+  const __m512i vDash = _mm512_set1_epi8('-');
+  const __m512i vGap = _mm512_set1_epi8((char)MSA_GAP);
+  const __m512i vZero = _mm512_setzero_si512();
+
+  size_t out = 0;
+  int lower = 0;
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
+  const unsigned char* const end = p + row.size();
+
+  while ((size_t)(end - p) >= 64 && out + 64 <= width) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+    const __m512i idx = _mm512_sub_epi8(v, vA);
+    const __mmask64 isUpM = _mm512_cmplt_epu8_mask(idx, v26);
+    const __mmask64 isDashM = _mm512_cmpeq_epi8_mask(v, vDash);
+    const uint64_t aMask = (uint64_t)(isUpM | isDashM);
+
+    __m512i res = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(vLutLo, idx),
+                                           _mm512_cmpgt_epi8_mask(idx, v15), vLutHi, idx);
+    res = _mm512_mask_mov_epi8(res, isDashM, vGap);
+
+    if (aMask == ~0ULL) {
+      _mm512_storeu_si512(reinterpret_cast<void*>(tokOut + out), res);
+      _mm512_storeu_si512(reinterpret_cast<void*>(delOut + out), vZero);
+      if (lower > 0) {
+        delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
+        lower = 0;
+      }
+      p += 64;
+      out += 64;
+      continue;
+    }
+
+    const uint64_t lMask = (uint64_t)_mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, va), v26);
+    if (aMask == 0ULL) {
+      lower += __builtin_popcountll(lMask);
+      if (lower > 255) lower = 255;
+      p += 64;
+      continue;
+    }
+
+    const size_t outStart = out;
+    _mm512_storeu_si512(reinterpret_cast<void*>(delOut + outStart), vZero);
+    const __m256i lo256 = _mm512_castsi512_si256(res);
+    const __m256i hi256 = _mm512_extracti64x4_epi64(res, 1);
+    const __m128i qs[4] = {
+        _mm256_castsi256_si128(lo256),
+        _mm256_extracti128_si256(lo256, 1),
+        _mm256_castsi256_si128(hi256),
+        _mm256_extracti128_si256(hi256, 1),
+    };
+    uint8_t* dst = tokOut + outStart;
+    for (int qi = 0; qi < 4; ++qi) {
+      const uint16_t m16 = (uint16_t)((aMask >> (qi * 16)) & 0xFFFFu);
+      const uint8_t mLo = (uint8_t)(m16 & 0xFFu);
+      const uint8_t mHi = (uint8_t)(m16 >> 8);
+      _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(qs[qi], _mm_loadl_epi64((const __m128i*)&CHAI_COMPACT8_LUT[mLo])));
+      dst += CHAI_POPCNT8_LUT[mLo];
+      _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(qs[qi], 8), _mm_loadl_epi64((const __m128i*)&CHAI_COMPACT8_LUT[mHi])));
+      dst += CHAI_POPCNT8_LUT[mHi];
+    }
+    const size_t outN = (size_t)(dst - (tokOut + outStart));
+
+    if (lMask != 0ULL || lower > 0) {
+      const int firstA = __builtin_ctzll(aMask);
+      const int leadCnt = (firstA == 0) ? 0 : __builtin_popcountll(lMask << (64 - firstA));
+      const int totalLead = lower + leadCnt;
+      if (totalLead > 0) delOut[outStart] = (uint8_t)(totalLead > 255 ? 255 : totalLead);
+      if (lMask != 0ULL) {
+        const int lastA = 63 - __builtin_clzll(aMask);
+        uint64_t inner = (lastA <= firstA) ? 0ULL : (((lMask << (64 - lastA)) >> (64 - lastA)) & (~0ULL << firstA));
+        while (inner != 0ULL) {
+          const int b = __builtin_ctzll(inner);
+          const int gap = __builtin_ctzll(aMask >> b);
+          const int nextA = b + gap;
+          const size_t outIdx = outStart + (size_t)__builtin_popcountll(aMask << (64 - nextA));
+          delOut[outIdx] = (uint8_t)__builtin_popcountll((lMask >> b) << (64 - gap));
+          inner &= (~0ULL << nextA);
+        }
+        lower = (lastA == 63) ? 0 : __builtin_popcountll(lMask >> (lastA + 1));
+      } else {
+        lower = 0;
+      }
+    }
+    out = outStart + outN;
+    p += 64;
+  }
+  while (p < end && out < width) {
+    const unsigned char ch = *p++;
+    const int8_t code = LUT[ch];
+    if (code >= 0) {
+      tokOut[out] = (uint8_t)code;
+      delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
+      ++out;
+      lower = 0;
+    } else {
+      lower += (unsigned)(ch - (unsigned char)'a') < 26u ? 1 : 0;
+    }
+  }
+  if (out < width) {
+    std::memset(tokOut + out, MSA_GAP, width - out);
+    std::memset(delOut + out, 0, width - out);
+  }
+}
+
+__attribute__((target("popcnt")))
+inline void chaiEmitDel64Popcnt(uint64_t aMask, uint64_t lMask, int& lower, uint8_t* dDst, size_t maxOut = 64) noexcept {
+  const int firstA = __builtin_ctzll(aMask);
+  const int leadCnt = (firstA == 0) ? 0 : __builtin_popcountll(lMask << (64 - firstA));
+  const int totalLead = lower + leadCnt;
+  if (totalLead > 0) dDst[0] = (uint8_t)(totalLead > 255 ? 255 : totalLead);
+  if (lMask != 0ULL) {
+    const int lastA = 63 - __builtin_clzll(aMask);
+    uint64_t inner = (lastA <= firstA) ? 0ULL : (((lMask << (64 - lastA)) >> (64 - lastA)) & (~0ULL << firstA));
+    while (inner != 0ULL) {
+      const int b = __builtin_ctzll(inner);
+      const int gap = __builtin_ctzll(aMask >> b);
+      const int nextA = b + gap;
+      const size_t idx = (size_t)__builtin_popcountll(aMask << (64 - nextA));
+      if (idx >= maxOut) break;
+      dDst[idx] = (uint8_t)__builtin_popcountll((lMask >> b) << (64 - gap));
+      inner &= (~0ULL << nextA);
+    }
+    lower = (lastA == 63) ? 0 : __builtin_popcountll(lMask >> (lastA + 1));
+  } else {
+    lower = 0;
+  }
+}
+
+// AVX-512VBMI + AVX-512VBMI2 64-byte tokeniser using VPERMB 64-entry LUT + register VPCOMPRESSB.
+__attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt")))
+inline void chaiTokeniseExactBytesAvx512(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+  if (width == 0) return;
+  const __m512i vLut64 = _mm512_load_si512(reinterpret_cast<const void*>(CHAI_VPERMB_LUT64.data()));
+  const __m512i vA = _mm512_set1_epi8('A');
+  const __m512i va = _mm512_set1_epi8('a');
+  const __m512i v26 = _mm512_set1_epi8(26);
+  const __m512i vDash = _mm512_set1_epi8('-');
+  const __m512i vZero = _mm512_setzero_si512();
+
+  size_t out = 0;
+  int lower = 0;
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
+  const unsigned char* const end = p + row.size();
+
+  while ((size_t)(end - p) >= 64 && out + 64 <= width) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(p));
+    const __mmask64 isUpM = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, vA), v26);
+    const __mmask64 isDashM = _mm512_cmpeq_epi8_mask(v, vDash);
+    const uint64_t aMask = (uint64_t)(isUpM | isDashM);
+    const __m512i res = _mm512_permutexvar_epi8(v, vLut64);
+
+    if (aMask == ~0ULL) {
+      _mm512_storeu_si512(reinterpret_cast<void*>(tokOut + out), res);
+      _mm512_storeu_si512(reinterpret_cast<void*>(delOut + out), vZero);
+      if (lower > 0) {
+        delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
+        lower = 0;
+      }
+      p += 64;
+      out += 64;
+      continue;
+    }
+
+    const uint64_t lMask = (uint64_t)_mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, va), v26);
+    if (aMask == 0ULL) {
+      lower += __builtin_popcountll(lMask);
+      if (lower > 255) lower = 255;
+      p += 64;
+      continue;
+    }
+
+    const size_t outStart = out;
+    const size_t outN = (size_t)__builtin_popcountll(aMask);
+    _mm512_storeu_si512(reinterpret_cast<void*>(tokOut + outStart),
+                        _mm512_maskz_compress_epi8((__mmask64)aMask, res));
+    _mm512_storeu_si512(reinterpret_cast<void*>(delOut + outStart), vZero);
+    if (lMask != 0ULL || lower > 0) chaiEmitDel64Popcnt(aMask, lMask, lower, delOut + outStart);
+    out = outStart + outN;
+    p += 64;
+  }
+
+  // Masked 64-byte VBMI2 tail loop: direct _mm512_mask_storeu_epi8 avoids stack STLF stalls & OOB reads/writes.
+  while (p < end && out < width) {
+    const size_t chunk = std::min<size_t>((size_t)(end - p), 64);
+    const __mmask64 loadM = (chunk == 64) ? ~__mmask64(0) : ((__mmask64(1) << chunk) - 1u);
+    const __m512i v = _mm512_maskz_loadu_epi8(loadM, p);
+    const __mmask64 isUpM = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, vA), v26);
+    const __mmask64 isDashM = _mm512_cmpeq_epi8_mask(v, vDash);
+    const uint64_t aMask = (uint64_t)(isUpM | isDashM);
+    const uint64_t lMask = (uint64_t)_mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, va), v26);
+
+    if (aMask == 0ULL) {
+      lower += __builtin_popcountll(lMask);
+      if (lower > 255) lower = 255;
+      p += chunk;
+      continue;
+    }
+
+    const size_t outN = (size_t)__builtin_popcountll(aMask);
+    const size_t take = std::min(outN, width - out);
+    const __mmask64 takeM = (take == 64) ? ~__mmask64(0) : ((__mmask64(1) << take) - 1u);
+    const __m512i comp = _mm512_maskz_compress_epi8((__mmask64)aMask, _mm512_permutexvar_epi8(v, vLut64));
+    _mm512_mask_storeu_epi8(tokOut + out, takeM, comp);
+    _mm512_mask_storeu_epi8(delOut + out, takeM, vZero);
+    if (lMask != 0ULL || lower > 0) chaiEmitDel64Popcnt(aMask, lMask, lower, delOut + out, take);
+    out += take;
+    p += chunk;
+  }
+
+  if (out < width) {
+    std::memset(tokOut + out, MSA_GAP, width - out);
+    std::memset(delOut + out, 0, width - out);
+  }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+inline void chaiAccumDelTileAvx512(const uint8_t* delBase, const int* keptPtr, size_t nKeptSz,
+                                   size_t w, int k0, int len, int64_t* tileDel) noexcept {
+  if (len <= 0) return;
+  std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
+  if (nKeptSz == 0) return;
+  const __m512i vZero = _mm512_setzero_si512();
+  int kk = 0;
+  for (; kk + 64 <= len; kk += 64) {
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      // Flush into int64_t every <= 16,000,000 rows so uint32_t sums (<= 4.08e9) can never overflow.
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      __m512i sum0 = vZero, sum1 = vZero, sum2 = vZero, sum3 = vZero;
+      while (ri < outerEnd) {
+        // Accumulate <= 255 rows in uint16_t (max 255*255 = 65025 < 65535), then widen to uint32_t.
+        const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+        __m512i acc0 = vZero, acc1 = vZero;
+        for (; ri < batchEnd; ++ri) {
+          const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+          acc0 = _mm512_add_epi16(acc0, _mm512_cvtepu8_epi16(
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dRow))));
+          acc1 = _mm512_add_epi16(acc1, _mm512_cvtepu8_epi16(
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dRow + 32))));
+        }
+        sum0 = _mm512_add_epi32(sum0, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc0)));
+        sum1 = _mm512_add_epi32(sum1, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(acc0, 1)));
+        sum2 = _mm512_add_epi32(sum2, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc1)));
+        sum3 = _mm512_add_epi32(sum3, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(acc1, 1)));
+      }
+      alignas(64) uint32_t buf[64];
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 0), sum0);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 16), sum1);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 32), sum2);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 48), sum3);
+      for (int j = 0; j < 64; ++j) tileDel[kk + j] += (int64_t)buf[j];
+    }
+  }
+  const int rem = len - kk;
+  if (rem >= 32) {
+    const int remHi = rem - 32;
+    const __mmask64 hiMask = (remHi > 0) ? ((__mmask64(1) << remHi) - 1u) : __mmask64(0);
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      __m512i sum0 = vZero, sum1 = vZero, sum2 = vZero, sum3 = vZero;
+      if (remHi == 0) {
+        while (ri < outerEnd) {
+          const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+          __m512i acc0 = vZero;
+          for (; ri < batchEnd; ++ri) {
+            const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+            acc0 = _mm512_add_epi16(acc0, _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dRow))));
+          }
+          sum0 = _mm512_add_epi32(sum0, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc0)));
+          sum1 = _mm512_add_epi32(sum1, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(acc0, 1)));
+        }
+      } else {
+        while (ri < outerEnd) {
+          const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+          __m512i acc0 = vZero, acc1 = vZero;
+          for (; ri < batchEnd; ++ri) {
+            const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+            acc0 = _mm512_add_epi16(acc0, _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dRow))));
+            const __m512i vHi = _mm512_maskz_loadu_epi8(hiMask, dRow + 32);
+            acc1 = _mm512_add_epi16(acc1, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(vHi)));
+          }
+          sum0 = _mm512_add_epi32(sum0, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc0)));
+          sum1 = _mm512_add_epi32(sum1, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(acc0, 1)));
+          sum2 = _mm512_add_epi32(sum2, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc1)));
+          sum3 = _mm512_add_epi32(sum3, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(acc1, 1)));
+        }
+      }
+      alignas(64) uint32_t buf[64];
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 0), sum0);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 16), sum1);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 32), sum2);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 48), sum3);
+      for (int j = 0; j < rem; ++j) tileDel[kk + j] += (int64_t)buf[j];
+    }
+  } else if (rem > 0) {
+    const __mmask64 loMask = (__mmask64(1) << rem) - 1u;
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      __m512i sum0 = vZero, sum1 = vZero;
+      while (ri < outerEnd) {
+        const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+        __m512i acc0 = vZero;
+        for (; ri < batchEnd; ++ri) {
+          const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+          const __m512i vLo = _mm512_maskz_loadu_epi8(loMask, dRow);
+          acc0 = _mm512_add_epi16(acc0, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(vLo)));
+        }
+        sum0 = _mm512_add_epi32(sum0, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(acc0)));
+        sum1 = _mm512_add_epi32(sum1, _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(acc0, 1)));
+      }
+      alignas(64) uint32_t buf[32];
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 0), sum0);
+      _mm512_store_si512(reinterpret_cast<void*>(buf + 16), sum1);
+      for (int j = 0; j < rem; ++j) tileDel[kk + j] += (int64_t)buf[j];
+    }
+  }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+inline void chaiAdd4CountsMod256Avx512(uint8_t* dst0, const uint8_t* s1,
+                                       const uint8_t* s2, const uint8_t* s3, size_t bytes) noexcept {
+  size_t off = 0;
+  for (; off + 64 <= bytes; off += 64) {
+    const __m512i a = _mm512_add_epi8(_mm512_loadu_si512(reinterpret_cast<const void*>(dst0 + off)),
+                                      _mm512_loadu_si512(reinterpret_cast<const void*>(s1 + off)));
+    const __m512i b = _mm512_add_epi8(_mm512_loadu_si512(reinterpret_cast<const void*>(s2 + off)),
+                                      _mm512_loadu_si512(reinterpret_cast<const void*>(s3 + off)));
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst0 + off), _mm512_add_epi8(a, b));
+  }
+  for (; off + 32 <= bytes; off += 32) {
+    const __m256i a = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + off)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + off)));
+    const __m256i b = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + off)),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + off)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + off), _mm256_add_epi8(a, b));
+  }
+  for (; off < bytes; ++off) dst0[off] = (uint8_t)(dst0[off] + s1[off] + s2[off] + s3[off]);
+}
+#endif
+
+inline void chaiAdd4CountsMod256Scalar(uint8_t* dst0, const uint8_t* s1,
+                                       const uint8_t* s2, const uint8_t* s3, size_t bytes) noexcept {
+#if LF_CHAI_ARM64_NEON
+  size_t off = 0;
+  for (; off + 16 <= bytes; off += 16) {
+    const uint8x16_t a = vaddq_u8(vld1q_u8(dst0 + off), vld1q_u8(s1 + off));
+    const uint8x16_t b = vaddq_u8(vld1q_u8(s2 + off), vld1q_u8(s3 + off));
+    vst1q_u8(dst0 + off, vaddq_u8(a, b));
+  }
+  for (; off < bytes; ++off) dst0[off] = (uint8_t)(dst0[off] + s1[off] + s2[off] + s3[off]);
+#else
+  for (size_t off = 0; off < bytes; ++off) dst0[off] = (uint8_t)(dst0[off] + s1[off] + s2[off] + s3[off]);
+#endif
+}
+
+// 4-way unrolled kept-row uint8_t wrapping histogram (eliminates cross-row STLF stalls on conserved columns).
+// Sums tc0 + tc1 + tc2 + tc3 modulo 256 back into tc0[0..len-1][0..31].
+template <int TILE>
+inline void chaiAccumTokTileMod256(const uint8_t* tokBase, const int* keptPtr, size_t nKeptSz,
+                                   size_t w, int k0, int len,
+                                   uint8_t (&tc0)[TILE][32], uint8_t (&tc1)[TILE][32],
+                                   uint8_t (&tc2)[TILE][32], uint8_t (&tc3)[TILE][32],
+                                   bool useAvx512Bw, bool useAvx2) noexcept {
+  if (len <= 0) return;
+  const size_t bytes = (size_t)len * 32;
+  std::memset(tc0, 0, bytes);
+  if (nKeptSz >= 4) {
+    std::memset(tc1, 0, bytes);
+    std::memset(tc2, 0, bytes);
+    std::memset(tc3, 0, bytes);
+  }
+  const size_t nKept4 = nKeptSz & ~(size_t)3;
+  size_t ri = 0;
+  for (; ri < nKept4; ri += 4) {
+    const uint8_t* r0 = tokBase + (size_t)keptPtr[ri + 0] * w + (size_t)k0;
+    const uint8_t* r1 = tokBase + (size_t)keptPtr[ri + 1] * w + (size_t)k0;
+    const uint8_t* r2 = tokBase + (size_t)keptPtr[ri + 2] * w + (size_t)k0;
+    const uint8_t* r3 = tokBase + (size_t)keptPtr[ri + 3] * w + (size_t)k0;
+    int kk = 0;
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for (; kk + 4 <= len; kk += 4) {
+      uint32_t w0, w1, w2, w3;
+      std::memcpy(&w0, r0 + kk, 4);
+      std::memcpy(&w1, r1 + kk, 4);
+      std::memcpy(&w2, r2 + kk, 4);
+      std::memcpy(&w3, r3 + kk, 4);
+      ++tc0[kk + 0][(uint8_t)w0];         ++tc1[kk + 0][(uint8_t)w1];         ++tc2[kk + 0][(uint8_t)w2];         ++tc3[kk + 0][(uint8_t)w3];
+      ++tc0[kk + 1][(uint8_t)(w0 >> 8)];  ++tc1[kk + 1][(uint8_t)(w1 >> 8)];  ++tc2[kk + 1][(uint8_t)(w2 >> 8)];  ++tc3[kk + 1][(uint8_t)(w3 >> 8)];
+      ++tc0[kk + 2][(uint8_t)(w0 >> 16)]; ++tc1[kk + 2][(uint8_t)(w1 >> 16)]; ++tc2[kk + 2][(uint8_t)(w2 >> 16)]; ++tc3[kk + 2][(uint8_t)(w3 >> 16)];
+      ++tc0[kk + 3][w0 >> 24];            ++tc1[kk + 3][w1 >> 24];            ++tc2[kk + 3][w2 >> 24];            ++tc3[kk + 3][w3 >> 24];
+    }
+#endif
+    for (; kk < len; ++kk) {
+      const uint8_t b0 = r0[kk], b1 = r1[kk], b2 = r2[kk], b3 = r3[kk];
+      ++tc0[kk][b0]; ++tc1[kk][b1]; ++tc2[kk][b2]; ++tc3[kk][b3];
+    }
+  }
+  for (; ri < nKeptSz; ++ri) {
+    const uint8_t* r0 = tokBase + (size_t)keptPtr[ri] * w + (size_t)k0;
+    int kk = 0;
+    for (; kk + 4 <= len; kk += 4) {
+      ++tc0[kk + 0][r0[kk + 0]]; ++tc0[kk + 1][r0[kk + 1]];
+      ++tc0[kk + 2][r0[kk + 2]]; ++tc0[kk + 3][r0[kk + 3]];
+    }
+    for (; kk < len; ++kk) ++tc0[kk][r0[kk]];
+  }
+  if (nKeptSz >= 4) {
+    uint8_t* const p0 = &tc0[0][0];
+    const uint8_t* const p1 = &tc1[0][0];
+    const uint8_t* const p2 = &tc2[0][0];
+    const uint8_t* const p3 = &tc3[0][0];
+#if LF_CHAI_MSA_AVX512
+    if (useAvx512Bw) {
+      chaiAdd4CountsMod256Avx512(p0, p1, p2, p3, bytes);
+      return;
+    }
+#else
+    (void)useAvx512Bw;
+#endif
+#if LF_CHAI_X86_AVX2
+    if (useAvx2) {
+      chaiAdd4CountsMod256Avx2(p0, p1, p2, p3, bytes);
+      return;
+    }
+#else
+    (void)useAvx2;
+#endif
+    chaiAdd4CountsMod256Scalar(p0, p1, p2, p3, bytes);
+  }
+}
 
 #if LF_CHAI_ARM64_NEON
 inline uint16_t chaiNeonMovemask16(uint8x16_t mask) noexcept {
@@ -445,19 +980,8 @@ inline void chaiAccumDelTileNeon(const uint8_t* delBase, const int* keptPtr, siz
 }
 #endif
 
-// Tokenise directly into caller-provided uint8_t buffers of length `width` (padded with MSA_GAP / 0).
-inline void chaiTokeniseExactBytes(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
-#if LF_CHAI_X86_AVX2
-  if (width >= 32 && row.size() >= 32 && chaiHasAvx2()) {
-    chaiTokeniseExactBytesAvx2(row, width, tokOut, delOut);
-    return;
-  }
-#elif LF_CHAI_ARM64_NEON
-  if (width >= 16 && row.size() >= 16) {
-    chaiTokeniseExactBytesNeon(row, width, tokOut, delOut);
-    return;
-  }
-#endif
+inline void chaiTokeniseExactBytesScalar(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+  if (width == 0) return;
   const int8_t* LUT = chaiAaLut2().data();
   size_t out = 0;
   unsigned lower = 0;
@@ -523,6 +1047,33 @@ inline void chaiTokeniseExactBytes(std::string_view row, size_t width, uint8_t* 
     std::memset(tokOut + out, MSA_GAP, width - out);
     std::memset(delOut + out, 0, width - out);
   }
+}
+
+// Tokenise directly into caller-provided uint8_t buffers of length `width` (padded with MSA_GAP / 0).
+inline void chaiTokeniseExactBytes(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+  if (width == 0) return;
+#if LF_CHAI_MSA_AVX512
+  if (chaiHasAvx512Vbmi2()) {
+    chaiTokeniseExactBytesAvx512(row, width, tokOut, delOut);
+    return;
+  }
+  if (width >= 64 && row.size() >= 64 && chaiHasAvx512BwMsa()) {
+    chaiTokeniseExactBytesAvx512Bw(row, width, tokOut, delOut);
+    return;
+  }
+#endif
+#if LF_CHAI_X86_AVX2
+  if (width >= 32 && row.size() >= 32 && chaiHasAvx2()) {
+    chaiTokeniseExactBytesAvx2(row, width, tokOut, delOut);
+    return;
+  }
+#elif LF_CHAI_ARM64_NEON
+  if (width >= 16 && row.size() >= 16) {
+    chaiTokeniseExactBytesNeon(row, width, tokOut, delOut);
+    return;
+  }
+#endif
+  chaiTokeniseExactBytesScalar(row, width, tokOut, delOut);
 }
 
 inline void chaiTokeniseBytes(std::string_view row, long width, std::vector<uint8_t>& tokOut, std::vector<uint8_t>& delOut) {
@@ -1038,6 +1589,66 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
 
   constexpr int TILE = 64;
   static_assert(MSA_GAP < RESTYPES && RESTYPES == 31, "Chai protein tokens lie in [0, 21] < RESTYPES (31)");
+#if LF_CHAI_MSA_AVX512
+  const bool useAvx512Bw = chaiHasAvx512BwMsa();
+#else
+  const bool useAvx512Bw = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+
+  // Unified per-tile worker for both parallel (>=2 tiles) and serial (<2 tiles) paths:
+  // - 4 independent L1-resident stride-32 uint8_t tables (8 KB total) eliminate cross-row STLF stalls;
+  // - SIMD uint16->uint32->int64 deletion accumulation runs on all tile counts (including L <= 64).
+  auto runProfTile = [&](size_t c, int k0, int len,
+                         uint8_t (&tc0)[TILE][32], uint8_t (&tc1)[TILE][32],
+                         uint8_t (&tc2)[TILE][32], uint8_t (&tc3)[TILE][32],
+                         int64_t (&tileDel)[TILE]) {
+    const ChaiCompactContext& m = contexts[c];
+    const uint8_t* tokBase = m.tokens.get();
+    const uint8_t* delBase = m.deletions.get();
+    const int* tokMap = tokenOf[c].data();
+    const int* keptPtr = keptPerChain[c].data();
+    const size_t nKeptSz = keptPerChain[c].size();
+    const double nKept = (double)nKeptSz;
+    const size_t w = (size_t)m.width;
+
+    // Every byte in contexts[0..nChains-1].tokens was emitted by chaiTokenise{Exact,}Bytes / MSA_GAP in [0, 21].
+    chaiAccumTokTileMod256<TILE>(tokBase, keptPtr, nKeptSz, w, k0, len, tc0, tc1, tc2, tc3, useAvx512Bw, useAvx2);
+
+#if LF_CHAI_MSA_AVX512
+    if (useAvx512Bw) {
+      chaiAccumDelTileAvx512(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+    } else
+#endif
+#if LF_CHAI_X86_AVX2
+    if (useAvx2) {
+      chaiAccumDelTileAvx2(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+    } else
+#elif LF_CHAI_ARM64_NEON
+    if (len >= 16) {
+      chaiAccumDelTileNeon(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+    } else
+#endif
+    {
+      chaiAccumDelTileScalar(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+    }
+
+    for (int kk = 0; kk < len; ++kk) {
+      const uint8_t* col = tc0[kk];
+      long total = 0;
+      for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
+      const int t = tokMap[k0 + kk];
+      const double denom = (double)std::max(total, 1L);
+      float* pDst = b.profile.data() + (size_t)t * RESTYPES;
+      for (int q = 0; q < RESTYPES; ++q) pDst[q] = (float)((double)col[q] / denom);
+      b.deletionMean[t] = (float)((double)tileDel[kk] / nKept);
+    }
+  };
+
   struct ProfTileTask { size_t chain; int k0; int len; };
   std::vector<ProfTileTask> tileTasks;
   if (totalProfWork >= (size_t)262144) {
@@ -1048,122 +1659,21 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
     }
   }
   if (tileTasks.size() >= 2) {
-#if LF_CHAI_X86_AVX2
-    const bool useAvx2 = chaiHasAvx2();
-#endif
     detail::parallelFor(tileTasks.size(), 1, [&](size_t tLo, size_t tHi, size_t) {
-      // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); 2 KB 32-stride tile stays hot in L1.
-      uint8_t tileCounts[TILE][32];
+      alignas(64) uint8_t tc0[TILE][32], tc1[TILE][32], tc2[TILE][32], tc3[TILE][32];
       int64_t tileDel[TILE];
       for (size_t ti = tLo; ti < tHi; ++ti) {
-        const size_t c = tileTasks[ti].chain;
-        const int k0 = tileTasks[ti].k0;
-        const int len = tileTasks[ti].len;
-        const ChaiCompactContext& m = contexts[c];
-        const uint8_t* tokBase = m.tokens.get();
-        const uint8_t* delBase = m.deletions.get();
-        const int* tokMap = tokenOf[c].data();
-        const int* keptPtr = keptPerChain[c].data();
-        const size_t nKeptSz = keptPerChain[c].size();
-        const double nKept = (double)nKeptSz;
-        const size_t w = (size_t)m.width;
-        std::memset(tileCounts, 0, (size_t)len * 32 * sizeof(uint8_t));
-        // Every byte in contexts[0..nChains-1].tokens was emitted by chaiTokenise{Exact,}Bytes / MSA_GAP in [0, 21].
-        auto accumTokRow = [&](const uint8_t* tRow) {
-          uint8_t (*tc)[32] = tileCounts;
-          int kk = 0;
-          for (; kk + 4 <= len; kk += 4, tc += 4) {
-            ++tc[0][tRow[kk + 0]]; ++tc[1][tRow[kk + 1]];
-            ++tc[2][tRow[kk + 2]]; ++tc[3][tRow[kk + 3]];
-          }
-          for (; kk < len; ++kk, ++tc) ++tc[0][tRow[kk]];
-        };
-#if LF_CHAI_X86_AVX2
-        if (useAvx2 && len >= 32) {
-          for (size_t ri = 0; ri < nKeptSz; ++ri)
-            accumTokRow(tokBase + (size_t)keptPtr[ri] * w + (size_t)k0);
-          chaiAccumDelTileAvx2(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
-        } else
-#elif LF_CHAI_ARM64_NEON
-        if (len >= 16) {
-          for (size_t ri = 0; ri < nKeptSz; ++ri)
-            accumTokRow(tokBase + (size_t)keptPtr[ri] * w + (size_t)k0);
-          chaiAccumDelTileNeon(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
-        } else
-#endif
-        {
-          // Batch <= 255 rows in uint16_t (max 255*255 = 65025 < 65535) so compilers auto-vectorize cleanly.
-          std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
-          uint16_t accDel[TILE];
-          for (size_t ri = 0; ri < nKeptSz; ) {
-            const size_t batchEnd = std::min(nKeptSz, ri + (size_t)255);
-            std::memset(accDel, 0, (size_t)len * sizeof(uint16_t));
-            for (; ri < batchEnd; ++ri) {
-              const size_t off = (size_t)keptPtr[ri] * w + (size_t)k0;
-              accumTokRow(tokBase + off);
-              const uint8_t* dRow = delBase + off;
-              for (int kk = 0; kk < len; ++kk) accDel[kk] = (uint16_t)(accDel[kk] + dRow[kk]);
-            }
-            for (int kk = 0; kk < len; ++kk) tileDel[kk] += (int64_t)accDel[kk];
-          }
-        }
-        for (int kk = 0; kk < len; ++kk) {
-          const uint8_t* col = tileCounts[kk];
-          long total = 0;
-          for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
-          const int t = tokMap[k0 + kk];
-          const double denom = (double)std::max(total, 1L);
-          float* pDst = b.profile.data() + (size_t)t * RESTYPES;
-          for (int q = 0; q < RESTYPES; ++q) pDst[q] = (float)((double)col[q] / denom);
-          b.deletionMean[t] = (float)((double)tileDel[kk] / nKept);
-        }
+        runProfTile(tileTasks[ti].chain, tileTasks[ti].k0, tileTasks[ti].len, tc0, tc1, tc2, tc3, tileDel);
       }
     });
   } else {
-    // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); stride-32 uint8 stays L1-hot.
-    std::vector<uint8_t> counts;
-    std::vector<int64_t> deletions;
+    alignas(64) uint8_t tc0[TILE][32], tc1[TILE][32], tc2[TILE][32], tc3[TILE][32];
+    int64_t tileDel[TILE];
     for (size_t c = 0; c < nChains; ++c) {
-      const ChaiCompactContext& m = contexts[c];
-      if (!m.width) continue;
-      const uint8_t* tokBase = m.tokens.get();
-      const uint8_t* delBase = m.deletions.get();
-      const auto& kept = keptPerChain[c];
-      const size_t w = (size_t)m.width;
-      const double nKept = (double)kept.size();
-      counts.assign(w * 32, 0);
-      deletions.assign(w, 0);
-      uint8_t* const cntBase = counts.data();
-      int64_t* const delSumBase = deletions.data();
-      for (int r : kept) {
-        const size_t off = (size_t)r * w;
-        const uint8_t* tRow = tokBase + off;
-        const uint8_t* dRow = delBase + off;
-        size_t k = 0;
-        for (; k + 4 <= w; k += 4) {
-          ++cntBase[(k + 0) * 32 + tRow[k + 0]];
-          ++cntBase[(k + 1) * 32 + tRow[k + 1]];
-          ++cntBase[(k + 2) * 32 + tRow[k + 2]];
-          ++cntBase[(k + 3) * 32 + tRow[k + 3]];
-          delSumBase[k + 0] += (int64_t)dRow[k + 0];
-          delSumBase[k + 1] += (int64_t)dRow[k + 1];
-          delSumBase[k + 2] += (int64_t)dRow[k + 2];
-          delSumBase[k + 3] += (int64_t)dRow[k + 3];
-        }
-        for (; k < w; ++k) {
-          ++cntBase[k * 32 + tRow[k]];
-          delSumBase[k] += (int64_t)dRow[k];
-        }
-      }
-      for (size_t k = 0; k < w; ++k) {
-        const uint8_t* col = cntBase + k * 32;
-        long total = 0;
-        for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
-        const int t = tokenOf[c][k];
-        const double denom = (double)std::max(total, 1L);
-        float* pDst = b.profile.data() + (size_t)t * RESTYPES;
-        for (int q = 0; q < RESTYPES; ++q) pDst[q] = (float)((double)col[q] / denom);
-        b.deletionMean[t] = (float)((double)delSumBase[k] / nKept);
+      const int w = contexts[c].width;
+      if (w <= 0) continue;
+      for (int k0 = 0; k0 < w; k0 += TILE) {
+        runProfTile(c, k0, std::min(TILE, w - k0), tc0, tc1, tc2, tc3, tileDel);
       }
     }
   }
