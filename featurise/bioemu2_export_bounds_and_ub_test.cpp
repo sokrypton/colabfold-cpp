@@ -4,11 +4,13 @@
 //       -fno-sanitize-recover=all -Ifeaturise featurise/bioemu2_export_bounds_and_ub_test.cpp -ldl -o /tmp/bioemu2_export_ub_test
 #include "bioemu2_export.h"
 
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,7 +52,9 @@ static fs::path writeTempFile(const fs::path& p, const std::string& content) {
 }
 
 int main() {
-  const fs::path tmpRoot = fs::temp_directory_path() / ("bioemu2_export_ub_" + std::to_string(std::rand()));
+  const uint64_t nonce =
+      (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t)std::random_device{}() << 32);
+  const fs::path tmpRoot = fs::temp_directory_path() / ("bioemu2_export_ub_" + std::to_string(nonce));
   fs::create_directories(tmpRoot);
   struct Cleanup {
     fs::path dir;
@@ -86,6 +90,9 @@ int main() {
         "[null]",
         "[\"\"]",
         "[\"   \"]",
+        "[\"NaN\"]",
+        "[\"Infinity\"]",
+        "[\"42abc\"]",
         "[[]]",
         "[{}]",
         "true",
