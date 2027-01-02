@@ -106,37 +106,6 @@ struct MsaPoolView {
   const int32_t* packed = nullptr;                             // batch.msaPacked, or
   const int32_t* codes = nullptr; const float* deletion = nullptr; const float* mask = nullptr;   // the three entries
 };
-inline void unpackMsaRow(const MsaPoolView& pool, size_t row, size_t n, int* codes, float* deletion, float* mask,
-                         int* paired = nullptr) {
-  const size_t at = row * n;
-  if (pool.packed) {
-    const int32_t* const p = pool.packed + at;
-    if (!paired) {
-      for (size_t k = 0; k < n; ++k) {
-        const int32_t v = p[k];
-        codes[k] = (int8_t)(v & 0xff);
-        deletion[k] = (float)((v >> 8) & 0xff);
-        mask[k] = (float)((v >> 16) & 1);
-      }
-    } else {
-      for (size_t k = 0; k < n; ++k) {
-        const int32_t v = p[k];
-        codes[k] = (int8_t)(v & 0xff);
-        deletion[k] = (float)((v >> 8) & 0xff);
-        mask[k] = (float)((v >> 16) & 1);
-        paired[k] = (v >> 17) & 1;
-      }
-    }
-    return;
-  }
-  static_assert(sizeof(int) == sizeof(int32_t), "unpackMsaRow expects 32-bit int");
-  const int32_t* const pc = pool.codes + at;
-  const float* const pd = pool.deletion + at;
-  const float* const pm = pool.mask + at;
-  for (size_t k = 0; k < n; ++k) { codes[k] = pc[k]; deletion[k] = pd[k]; mask[k] = pm[k]; }
-  if (paired) std::memset(paired, 0, n * sizeof(int));
-}
-
 
 // 🔴 THE SLOT DRAW, EVERY FOLD'S DEFAULT (msa-draw.js msaSlotSources is the twin): the alignment merged per chain AT
 // DRAW TIME, not before it. A pass draws its rows as above (chai-1: its prefix), then every chain whose part of a
@@ -196,6 +165,52 @@ inline bool packedSpanHasResidueAvx2(const int32_t* p, size_t len) {
   }
   return false;
 }
+
+// unpackedSpanHasResidueScalar, 8 cells at a time: the ordered signaling > is the scalar one's, so a NaN, a zero of
+// either sign or a negative mask is off, and the code is compared in all 32 bits.
+__attribute__((target("avx2")))
+inline bool unpackedSpanHasResidueAvx2(const int32_t* cRow, const float* mRow, size_t len) noexcept {
+  const __m256 vZeroF = _mm256_setzero_ps();
+  const __m256i vGap21 = _mm256_set1_epi32(21);
+  const __m256i vGap31 = _mm256_set1_epi32(31);
+  size_t k = 0;
+  for (; k + 8 <= len; k += 8) {
+    const __m256 vMaskPos = _mm256_cmp_ps(_mm256_loadu_ps(mRow + k), vZeroF, _CMP_GT_OS);
+    const __m256i vCode = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cRow + k));
+    const __m256i vGap = _mm256_or_si256(_mm256_cmpeq_epi32(vCode, vGap21), _mm256_cmpeq_epi32(vCode, vGap31));
+    const __m256i vLive = _mm256_andnot_si256(vGap, _mm256_castps_si256(vMaskPos));
+    if (!_mm256_testz_si256(vLive, vLive)) return true;
+  }
+  for (; k < len; ++k) {
+    if (mRow[k] > 0.0f && cRow[k] != 21 && cRow[k] != 31) return true;
+  }
+  return false;
+}
+
+// unpackPackedSpanScalar, 8 words at a time. Every float is an integer 0..255, exact in any rounding mode.
+__attribute__((target("avx2")))
+inline void unpackPackedSpanAvx2(const int32_t* p, size_t cnt, int* codes, float* deletion, float* mask,
+                                 int* paired, bool fillZeroPaired) noexcept {
+  const __m256i v0xff = _mm256_set1_epi32(0xff);
+  const __m256i v1 = _mm256_set1_epi32(1);
+  const __m256i vPairedBit = fillZeroPaired ? _mm256_setzero_si256() : v1;   // a filled chain's cells keep no bit
+  size_t k = 0;
+  for (; k + 8 <= cnt; k += 8) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + k));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(codes + k), _mm256_srai_epi32(_mm256_slli_epi32(v, 24), 24));
+    _mm256_storeu_ps(deletion + k, _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(v, 8), v0xff)));
+    _mm256_storeu_ps(mask + k, _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(v, 16), v1)));
+    if (paired)
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(paired + k), _mm256_and_si256(_mm256_srli_epi32(v, 17), vPairedBit));
+  }
+  for (; k < cnt; ++k) {
+    const int32_t v = p[k];
+    codes[k] = (int8_t)(v & 0xff);
+    deletion[k] = (float)((v >> 8) & 0xff);
+    mask[k] = (float)((v >> 16) & 1);
+    if (paired) paired[k] = fillZeroPaired ? 0 : (v >> 17) & 1;
+  }
+}
 #endif
 
 inline bool packedSpanHasResidueScalar(const int32_t* p, size_t len) noexcept {
@@ -244,8 +259,8 @@ inline bool unpackedSpanHasResidueScalar(const int32_t* cRow, const float* mRow,
   return false;
 }
 
-inline void unpackPackedSpan(const int32_t* p, size_t cnt, int* codes, float* deletion, float* mask,
-                             int* paired, bool fillZeroPaired) noexcept {
+inline void unpackPackedSpanScalar(const int32_t* p, size_t cnt, int* codes, float* deletion, float* mask,
+                                   int* paired, bool fillZeroPaired) noexcept {
   if (!paired) {
     for (size_t k = 0; k < cnt; ++k) {
       const int32_t v = p[k];
@@ -272,7 +287,44 @@ inline void unpackPackedSpan(const int32_t* p, size_t cnt, int* codes, float* de
   }
 }
 
+// cnt packed cells widened into the three entries, and paired where asked for (fillZeroPaired: zeros, not the cells'
+// bits). p and every output must not overlap one another: the callers' arrays are all distinct. useAvx2 is the
+// caller's hasAvx2(), read once a call.
+inline void unpackPackedSpan(const int32_t* p, size_t cnt, int* codes, float* deletion, float* mask,
+                             int* paired, bool fillZeroPaired, bool useAvx2 = false) noexcept {
+#if LF_MSA_DRAW_X86_AVX2
+  if (useAvx2 && cnt >= 8) {
+    unpackPackedSpanAvx2(p, cnt, codes, deletion, mask, paired, fillZeroPaired);
+    return;
+  }
+#else
+  (void)useAvx2;
+#endif
+  unpackPackedSpanScalar(p, cnt, codes, deletion, mask, paired, fillZeroPaired);
+}
+
 }  // namespace msa_draw_detail
+
+// one pool row widened. The outputs must not overlap the pool or one another.
+inline void unpackMsaRow(const MsaPoolView& pool, size_t row, size_t n, int* codes, float* deletion, float* mask,
+                         int* paired = nullptr) {
+  const size_t at = row * n;
+  if (pool.packed) {
+#if LF_MSA_DRAW_X86_AVX2
+    const bool useAvx2 = msa_draw_detail::hasAvx2();
+#else
+    const bool useAvx2 = false;
+#endif
+    msa_draw_detail::unpackPackedSpan(pool.packed + at, n, codes, deletion, mask, paired, false, useAvx2);
+    return;
+  }
+  static_assert(sizeof(int) == sizeof(int32_t), "unpackMsaRow expects 32-bit int");
+  const int32_t* const pc = pool.codes + at;
+  const float* const pd = pool.deletion + at;
+  const float* const pm = pool.mask + at;
+  for (size_t k = 0; k < n; ++k) { codes[k] = pc[k]; deletion[k] = pd[k]; mask[k] = pm[k]; }
+  if (paired) std::memset(paired, 0, n * sizeof(int));
+}
 
 // which pool rows hold a residue in which chain: rows x chains, once a fold
 inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows, size_t n, const std::vector<int>& chainOf,
@@ -306,10 +358,10 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
   }
   std::vector<uint8_t> occ((size_t)rows * (size_t)chains, 0);
   const Span* sp = heapSpans.empty() ? stackSpans : heapSpans.data();
-  if (pool.packed) {
 #if LF_MSA_DRAW_X86_AVX2
-    const bool useAvx2 = msa_draw_detail::hasAvx2();
+  const bool useAvx2 = msa_draw_detail::hasAvx2();
 #endif
+  if (pool.packed) {
     const int32_t* const base = pool.packed;
     for (int r = 0; r < rows; ++r) {
       const int32_t* const rowPtr = base + (size_t)r * n;
@@ -347,7 +399,20 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
       const int c = sp[s].chain;
       if (occRow[c]) continue;
       const size_t beg = sp[s].beg, len = sp[s].len;
-      if (msa_draw_detail::unpackedSpanHasResidueScalar(cRow + beg, mRow + beg, len)) occRow[c] = 1;
+      // The packed path's 1-cell probe.
+      if (mRow[beg] > 0.0f && cRow[beg] != 21 && cRow[beg] != 31) {
+        occRow[c] = 1;
+        continue;
+      }
+      if (len == 1) continue;
+      bool hit = false;
+#if LF_MSA_DRAW_X86_AVX2
+      if (useAvx2 && len - 1 >= 16)
+        hit = msa_draw_detail::unpackedSpanHasResidueAvx2(cRow + beg + 1, mRow + beg + 1, len - 1);
+      else
+#endif
+        hit = msa_draw_detail::unpackedSpanHasResidueScalar(cRow + beg + 1, mRow + beg + 1, len - 1);
+      if (hit) occRow[c] = 1;
     }
   }
   return occ;
@@ -450,6 +515,11 @@ inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, cons
     throw std::invalid_argument("unpackSlotRow: null pool buffer");
   const int* const co = chainOf.data();
   if (pool.packed) {
+#if LF_MSA_DRAW_X86_AVX2
+    const bool useAvx2 = msa_draw_detail::hasAvx2();
+#else
+    const bool useAvx2 = false;
+#endif
     const int32_t* const base = pool.packed;
     for (size_t i = 0; i < n;) {
       const int c = co[i];
@@ -462,7 +532,7 @@ inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, cons
       while (j < n && co[j] == c) ++j;
       const int32_t* const pRow = base + (size_t)sr * n + i;
       msa_draw_detail::unpackPackedSpan(pRow, j - i, codes + i, deletion + i, mask + i,
-                                        paired ? paired + i : nullptr, sr != row);
+                                        paired ? paired + i : nullptr, sr != row, useAvx2);
       i = j;
     }
     return;
