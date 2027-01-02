@@ -661,6 +661,14 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
         if (c.sequence.empty())
           throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no sequence");
         if (kind == "protein") {
+          // A letter the residue walk cannot type is refused here rather than substituted: protCode maps '-' to
+          // the MSA gap token, which is >= 0 and so passes the walk's `p < 0` guard and becomes an alanine typed
+          // as a gap, and any other unmapped letter falls back to "ALA" as well. The nucleic branch below already
+          // refuses an unknown base, and cf-af3's own reader allows only these letters (job.h, sequenceProblem).
+          for (unsigned char ch : c.sequence)
+            if (const int code = protCode((char)ch); code < 0 || code == GAP)
+              throw std::runtime_error("BioEmu2: " + where + " (protein): " + std::string(1, (char)ch) +
+                                       " is not one of the twenty amino acids");
           // (same shape as the constraints check above: "templates" written as an object failed isArray() and
           //  was dropped, where a one-element list is refused by the very next line)
           if (const Json* tmpls = e.get("templates"); !Json::absent(tmpls) && (!tmpls->isArray() || !tmpls->a.empty()))
