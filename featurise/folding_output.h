@@ -49,7 +49,12 @@ LF_PART_FN(0) std::vector<std::string> orderedChains(const Json& job)
 inline int numbered(const Json& job, const char* key, const std::string& chain, int position) {
   const auto* map = job.get(key);
   const auto* vals = map ? map->get(chain) : nullptr;
-  return vals ? integer(vals->a.at(static_cast<size_t>(static_cast<int64_t>(position) - 1)), key, INT32_MIN) : position;
+  if (!vals) return position;
+  if (!vals->isArray())
+    throw std::runtime_error(std::string(key ? key : "residueNumbering") + ": expected array for chain " + chain);
+  if (position < 1 || static_cast<size_t>(position - 1) >= vals->a.size())
+    throw std::out_of_range(std::string(key ? key : "residueNumbering") + ": residue position " + std::to_string(position) + " out of range for chain " + chain);
+  return integer(vals->a[static_cast<size_t>(position - 1)], key, INT32_MIN);
 }
 using Endpoint = std::tuple<std::string, int, std::string>;
 using Edge = std::pair<Endpoint, Endpoint>;
@@ -622,7 +627,12 @@ inline double parseDoubleFastOrJs(const std::string& s) {
 
 inline int numberedFromMap(const Json* map, const char* key, const std::string& chain, int position) {
   const auto* vals = map ? map->get(chain) : nullptr;
-  return vals ? integer(vals->a.at(static_cast<size_t>(static_cast<int64_t>(position) - 1)), key, INT32_MIN) : position;
+  if (!vals) return position;
+  if (!vals->isArray())
+    throw std::runtime_error(std::string(key ? key : "residueNumbering") + ": expected array for chain " + chain);
+  if (position < 1 || static_cast<size_t>(position - 1) >= vals->a.size())
+    throw std::out_of_range(std::string(key ? key : "residueNumbering") + ": residue position " + std::to_string(position) + " out of range for chain " + chain);
+  return integer(vals->a[static_cast<size_t>(position - 1)], key, INT32_MIN);
 }
 
 // Zero-copy semicolon-aware mmCIF `data_` block splitter matching lf::splitCifDataBlocks.
@@ -1143,9 +1153,15 @@ LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<
         if (seqLen <= 1) continue;
         const uint32_t cid = chainIntern.intern(chain);
         const Json* chainNums = jobNumbering ? jobNumbering->get(chain) : nullptr;
-        int curRes = chainNums ? integer(chainNums->a.at(0), "residueNumbering", INT32_MIN) : 1;
+        if (chainNums) {
+          if (!chainNums->isArray())
+            throw std::runtime_error("residueNumbering: expected array for chain " + chain);
+          if (chainNums->a.size() < seqLen)
+            throw std::out_of_range("residueNumbering: length shorter than sequence for chain " + chain);
+        }
+        int curRes = chainNums ? integer(chainNums->a[0], "residueNumbering", INT32_MIN) : 1;
         for (size_t i = 1; i < seqLen; ++i) {
-          const int nextRes = chainNums ? integer(chainNums->a.at(i), "residueNumbering", INT32_MIN) : (int)(i + 1);
+          const int nextRes = chainNums ? integer(chainNums->a[i], "residueNumbering", INT32_MIN) : (int)(i + 1);
           backbone.insert(out_detail::makePackedEdge({cid, a1, curRes}, {cid, a2, nextRes}));
           curRes = nextRes;
         }
@@ -2767,10 +2783,15 @@ LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
         if (fresh) {
           it->second.modelIds = byChainModel ? byChainModel->get(chain) : nullptr;
           it->second.outNums = byChainOut ? byChainOut->get(chain) : nullptr;
+          if (it->second.modelIds && !it->second.modelIds->isArray())
+            throw std::runtime_error("modelResidueNumbering: expected array for chain " + chain);
+          if (it->second.outNums && !it->second.outNums->isArray())
+            throw std::runtime_error("residueNumbering: expected array for chain " + chain);
           if (it->second.modelIds && it->second.modelIds->a.size() > 16) {
             const auto& arr = it->second.modelIds->a;
             it->second.idToFirstPos.reserve(arr.size() * 2 + 1);
             for (size_t idx = 0; idx < arr.size(); ++idx) {
+              if (!arr[idx].isNumber()) continue;
               const double vn = arr[idx].n;
               if (std::isfinite(vn) && vn >= (double)INT32_MIN && vn <= (double)INT32_MAX && vn == (double)(int)vn)
                 it->second.idToFirstPos.try_emplace((int)vn, (int)idx + 1);
@@ -2788,13 +2809,19 @@ LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
           if (fit == curCache->idToFirstPos.end()) throw std::runtime_error("Token residue absent from prepared input");
           position = fit->second;
         } else {
-          auto p = std::find_if(modelIds->a.begin(), modelIds->a.end(), [&](const auto& v) { return v.n == id; });
+          auto p = std::find_if(modelIds->a.begin(), modelIds->a.end(), [&](const auto& v) { return v.isNumber() && v.n == id; });
           if (p == modelIds->a.end()) throw std::runtime_error("Token residue absent from prepared input");
           position = (int)(p - modelIds->a.begin()) + 1;
         }
       }
       const Json* outNums = curCache->outNums;
-      resids.a[i] = number(outNums ? integer(outNums->a.at(static_cast<size_t>(static_cast<int64_t>(position) - 1)), "residueNumbering", INT32_MIN) : position);
+      if (outNums) {
+        if (position < 1 || static_cast<size_t>(position - 1) >= outNums->a.size())
+          throw std::out_of_range("residueNumbering: residue position " + std::to_string(position) + " out of range for chain " + chain);
+        resids.a[i] = number(integer(outNums->a[static_cast<size_t>(position - 1)], "residueNumbering", INT32_MIN));
+      } else {
+        resids.a[i] = number(position);
+      }
     }
   }
   const auto& sites = predicted.at("atom_site");
