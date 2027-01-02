@@ -465,7 +465,8 @@ inline void finalizeOne(const Json& job, const Block* annotationSource, const Js
   for (auto& c : tokens.a) c.s = chains.at(c.s);
   auto& resids = field(full, "token_res_ids");
   if (!resids.isArray() || resids.a.size() != tokens.a.size()) throw std::runtime_error("Token residue identities have the wrong length");
-  if (!af2(model) && model != "bioemu2") for (size_t i = 0; i < resids.a.size(); ++i) {
+  // AF2, BioEmu2, and ESMFold2 (colabfold-cuda #1111) already emit authored residueNumbering in token_res_ids.
+  if (!af2(model) && !ef2(model) && model != "bioemu2") for (size_t i = 0; i < resids.a.size(); ++i) {
     const auto& chain = tokens.a[i].s;
     const auto* byChain = job.get("modelResidueNumbering");
     const auto* modelIds = byChain ? byChain->get(chain) : nullptr;

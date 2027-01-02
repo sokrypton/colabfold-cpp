@@ -282,6 +282,31 @@ class AnnotationTransportTest(unittest.TestCase):
                                 error='Annotated source atom is absent')
                 self.assertEqual({p.name: p.read_bytes() for p in self.root.glob('prediction*')}, before)
 
+    def test_esmfold2_preserves_authored_token_res_ids(self):
+        # cf-ef2 writes authored residueNumbering directly into token_res_ids (colabfold-cuda #1111).
+        # Finalization must preserve them without re-indexing through modelResidueNumbering.
+        for family in ('esmfold2', 'esmfold2_fast', 'esmfold2_1', 'esmfold2_1_fast',
+                       'esmfold2_lm600m', 'esmfold2_lm300m'):
+            for authored in ([101, 102], [2, 1]):
+                with self.subTest(family=family, authored=authored):
+                    source = fields(CIF)
+                    source['_atom_site.auth_seq_id'] = [str(authored[0])] * 5 + [str(authored[1])] * 4
+                    self.source.write_text(text(source))
+                    self.run_native('prepare-input', f'--input={self.source}',
+                                    f'--out={self.native}', f'--family={family}')
+                    raw = self.prediction()
+                    raw['_atom_site.auth_seq_id'] = [str(authored[1])] * 4 + [str(authored[0])] * 5
+                    self.output.write_text(text(raw))
+                    conf_path = self.root / 'prediction_confidences.json'
+                    conf = json.loads(conf_path.read_text())
+                    conf['token_res_ids'] = authored
+                    conf_path.write_text(json.dumps(conf))
+                    self.run_native('finalize-output', f'--input={self.native / "job.json"}',
+                                    f'--out={self.output}', f'--family={family}')
+                    published = json.loads(conf_path.read_text())
+                    self.assertEqual(published['token_chain_ids'], ['X', 'X'])
+                    self.assertEqual(published['token_res_ids'], authored)
+
 
 if __name__ == '__main__':
     unittest.main()
