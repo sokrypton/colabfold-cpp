@@ -7,7 +7,9 @@
 #include "feat_parts.h"
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
@@ -97,15 +99,37 @@ struct ModifiedSpan {
 // (e.g. C1, O1) to the canonical-rank names (chem::canonicallyNamed) used by Boltz-2, IntelliFold-2, and ESMFold2.
 inline void remapSmilesBondAtoms(std::vector<DeclaredBond>& bonds, int polymerChains,
                                  const std::map<int, std::map<std::string, std::string>>& renames) {
-  if (renames.empty()) return;
+  if (renames.empty() || polymerChains < 0) return;
   for (auto& bond : bonds)
     for (BondEnd* end : {&bond.from, &bond.to}) {
-      if (!end->hasAtom || end->atom.empty()) continue;
+      if (!end->hasAtom || end->atom.empty() || end->asym < polymerChains) continue;
       auto it = renames.find(end->asym - polymerChains);
       if (it == renames.end()) continue;
       auto renamed = it->second.find(end->atom);
       if (renamed != it->second.end()) end->atom = renamed->second;
     }
+}
+
+namespace detail {
+inline bool validCompPartRange(const Component& l, const CompPart& part) {
+  return part.from >= 0 && part.count >= 0 && part.count <= INT_MAX - part.from
+      && (size_t)part.from <= l.atoms.size()
+      && (size_t)part.count <= l.atoms.size() - (size_t)part.from;
+}
+inline void validateCompPartRange(const Component& l, const CompPart& part, const char* fn) {
+  if (!validCompPartRange(l, part))
+    throw std::runtime_error(std::string(fn) + ": residue atom range out of bounds");
+}
+inline const CompPart* resolveCompPart(const Component& l, int residue, CompPart& whole, const char* fn) {
+  if (l.residues.empty()) {
+    if (l.atoms.size() > (size_t)INT_MAX)
+      throw std::runtime_error(std::string(fn) + ": residue atom range out of bounds");
+    whole = CompPart{l.code, 0, (int)l.atoms.size(), l.glycan};
+    return &whole;
+  }
+  if (l.residues.size() == 1) return &l.residues[0];
+  return residue >= 1 && (size_t)(residue - 1) < l.residues.size() ? &l.residues[(size_t)(residue - 1)] : nullptr;
+}
 }
 
 struct FeaturiseOptions {
@@ -376,7 +400,8 @@ LF_PART_FN(6) void atomGathers(Batch& b, const std::vector<int>& realAtoms, cons
 // protenix's and OpenDDE's leaving groups at the declared bonds (shared/af3/featurise/declared-leaving.js): the atoms
 // (indices into the component) of the first `count` leaving groups at `centre`, within [from, from + length)
 inline std::vector<int> leavingGroups(const Component& c, int from, int length, const std::string& centre, int count) {
-  if (from < 0 || length < 0 || (size_t)from > c.atoms.size() || (size_t)length > c.atoms.size() - (size_t)from)
+  if (from < 0 || length < 0 || length > INT_MAX - from
+      || (size_t)from > c.atoms.size() || (size_t)length > c.atoms.size() - (size_t)from)
     throw std::runtime_error("leavingGroups: atom range out of bounds");
   for (const auto& b : c.bonds) {
     if (b.from < 0 || (size_t)b.from >= c.atoms.size() || b.to < 0 || (size_t)b.to >= c.atoms.size())
@@ -402,7 +427,7 @@ inline std::vector<int> leavingGroups(const Component& c, int from, int length, 
     if (std::find(groups.begin(), groups.end(), group) == groups.end()) groups.push_back(group);
   }
   std::vector<int> out;
-  for (size_t g = 0; g < groups.size() && (int)g < count; ++g) out.insert(out.end(), groups[g].begin(), groups[g].end());
+  for (size_t g = 0; g < groups.size() && count > 0 && g < (size_t)count; ++g) out.insert(out.end(), groups[g].begin(), groups[g].end());
   return out;
 }
 // featurise.js standardCode: a standard residue's CCD code from its chain's letter, or ""
@@ -441,7 +466,14 @@ template <class ComponentOrPart> int ccdRestype(const ComponentOrPart& c) {
   return a < 0 ? 30 : a;
 }
 inline Component withoutAtoms(const Component& l, const std::set<int>& drop) {
+  for (size_t p = 0; p < l.residues.size(); ++p)
+    detail::validateCompPartRange(l, l.residues[p], "withoutAtoms");
+  for (const auto& b : l.bonds)
+    if (b.from < 0 || b.to < 0 || (size_t)b.from >= l.atoms.size() || (size_t)b.to >= l.atoms.size())
+      throw std::runtime_error("withoutAtoms: bond endpoint out of bounds");
   if (drop.empty()) return l;
+  if (l.atoms.size() > (size_t)INT_MAX)
+    throw std::runtime_error("withoutAtoms: atom count exceeds int range");
   Component out = l;
   out.atoms.clear(); out.bonds.clear();
   std::map<int, int> renumber;
@@ -464,24 +496,25 @@ inline Component withoutAtoms(const Component& l, const std::set<int>& drop) {
 // declared bonds' leaving groups name, kept as tokens and left out of the predicted-atom mask
 inline std::vector<std::set<int>> declaredLigandLeavingAtoms(int chainCount, const std::vector<Component>& ligands,
                                                             const FeaturiseOptions& o) {
+  if (chainCount < 0) throw std::runtime_error("declaredLigandLeavingAtoms: negative chainCount");
   std::vector<std::pair<std::tuple<int, int, std::string>, int>> count;
   for (auto& bond : o.bonds)
     for (const BondEnd* e : {&bond.from, &bond.to}) {
-      if (!e->hasAtom || e->atom.empty()) continue;
+      if (!e->hasAtom || e->atom.empty() || e->asym < chainCount) continue;
+      const int64_t li64 = (int64_t)e->asym - (int64_t)chainCount;
+      if ((size_t)li64 >= ligands.size()) continue;
       auto key = std::make_tuple(e->asym, e->residue, e->atom);
       bool found = false;
-      for (auto& [k, n] : count) if (k == key) { ++n; found = true; }
+      for (auto& [k, n] : count) if (k == key) { if (n < INT_MAX) ++n; found = true; }
       if (!found) count.push_back({key, 1});
     }
   std::vector<std::set<int>> out(ligands.size());
   for (auto& [key, n] : count) {
     auto [asym, residue, atom] = key;
-    int li = asym - chainCount;
-    if (li < 0 || li >= (int)ligands.size()) continue;
+    const size_t li = (size_t)((int64_t)asym - (int64_t)chainCount);
     const Component& l = ligands[li];
-    CompPart whole{l.code, 0, (int)l.atoms.size()};
-    const CompPart* part = l.residues.empty() ? &whole
-      : (residue - 1 >= 0 && residue - 1 < (int)l.residues.size() ? &l.residues[residue - 1] : nullptr);
+    CompPart whole{};
+    const CompPart* part = detail::resolveCompPart(l, residue, whole, "declaredLigandLeavingAtoms");
     if (!part) continue;
     for (int k : leavingGroups(l, part->from, part->count, atom, n)) out[li].insert(k);
   }
@@ -531,33 +564,36 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
   std::vector<std::pair<std::tuple<int, int, std::string>, int>> count;     // (in first-seen order, as a Map)
   for (auto& bond : o.bonds)
     for (const BondEnd* e : {&bond.from, &bond.to}) {
-      if (!e->hasAtom || e->atom.empty()) continue;
+      if (!e->hasAtom || e->atom.empty() || e->asym < 0) continue;
+      if ((size_t)e->asym >= chains.size() && (size_t)e->asym - chains.size() >= o.ligands.size()) continue;
       auto key = std::make_tuple(e->asym, e->residue, e->atom);
       bool found = false;
-      for (auto& [k, n] : count) if (k == key) { ++n; found = true; }
+      for (auto& [k, n] : count) if (k == key) { if (n < INT_MAX) ++n; found = true; }
       if (!found) count.push_back({key, 1});
     }
   std::vector<std::set<int>> dropOf(o.ligands.size());
   for (auto& [key, n] : count) {
     auto [asym, residue, atom] = key;
-    if (asym >= (int)chains.size()) {
-      int li = asym - (int)chains.size();
-      if (li >= (int)o.ligands.size()) continue;
+    if ((size_t)asym >= chains.size()) {
+      const size_t li = (size_t)asym - chains.size();
       const Component& l = o.ligands[li];
+      CompPart whole{};
+      const CompPart* part = detail::resolveCompPart(l, residue, whole, "declaredBondLeaving");
+      if (!part) continue;
       if (o.bondedLigandLeavingAll) {   // (esm prepare_input tokenize_ligand_ccd: has_covalent_bond -> every CCD leaving atom)
+        detail::validateCompPartRange(l, *part, "declaredBondLeaving");
+        if (l.atoms.size() > (size_t)INT_MAX)
+          throw std::runtime_error("declaredBondLeaving: atom count exceeds int range");
         for (int k = 0; k < (int)l.atoms.size(); ++k) if (l.atoms[k].leaving) dropOf[li].insert(k);
         continue;
       }
-      CompPart whole{l.code, 0, (int)l.atoms.size()};
-      const CompPart* part = l.residues.empty() ? &whole
-        : (residue - 1 >= 0 && residue - 1 < (int)l.residues.size() ? &l.residues[residue - 1] : nullptr);
-      if (!part) continue;
       for (int k : leavingGroups(l, part->from, part->count, atom, n)) dropOf[li].insert(k);
       continue;
     }
-    if (asym < 0) continue;
-    const std::string kind = asym < (int)kinds.size() ? kinds[asym] : "protein";
-    int at = residue - 1, length = asym < (int)chains.size() ? (int)chains[asym].size() : 0;
+    const std::string kind = (size_t)asym < kinds.size() ? kinds[(size_t)asym] : "protein";
+    const size_t length = chains[(size_t)asym].size();
+    if (length == 0 || residue <= 0) continue;
+    const size_t at = (size_t)(residue - 1);
     bool end = kind == "protein" ? at == length - 1 : at == 0;
     if (!end) continue;
     const std::string terminalAtom = kind == "protein" ? "OXT" : "OP3";
@@ -565,12 +601,14 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
     for (auto& m : o.modifications) if (m.chain == asym && m.position == residue) { mod = &m; break; }
     bool drops = false;
     if (mod) {
+      if (mod->component.atoms.size() > (size_t)INT_MAX)
+        throw std::runtime_error("declaredBondLeaving: atom count exceeds int range");
       for (int k : leavingGroups(mod->component, 0, (int)mod->component.atoms.size(), atom, n))
         if (mod->component.atoms[k].name == terminalAtom) drops = true;
     } else {
       drops = atom == (kind == "protein" ? "C" : "P");
     }
-    if (drops) terminalDropped.insert({asym, at});
+    if (drops) terminalDropped.insert({asym, (int)at});
   }
   std::vector<Component> out;
   for (size_t k = 0; k < o.ligands.size(); ++k) out.push_back(withoutAtoms(o.ligands[k], dropOf[k]));
@@ -1254,6 +1292,17 @@ LF_PART_FN(6) Batch featuriseProtein(const std::string& sequence, const Featuris
   // (and AF3's own rule after it: a glycan residue's O1 goes unless it is bonded)
   const std::vector<Component> ligands = o.keepLigandLeavingAtoms ? (o.declaredBondLeavingAtoms ? leftLigands : o.ligands)
                                                                   : glycanO1Leaving((int)chains.size(), o.declaredBondLeavingAtoms ? leftLigands : o.ligands, o);
+  for (const auto& ligand : ligands) {
+    if (ligand.atoms.size() > (size_t)INT_MAX)
+      throw std::runtime_error("featuriseProtein: residue atom range out of bounds");
+    for (const auto& part : ligand.residues)
+      detail::validateCompPartRange(ligand, part, "featuriseProtein");
+    for (const auto& bd : ligand.bonds)
+      if (bd.from < 0 || bd.to < 0
+          || (size_t)bd.from >= ligand.atoms.size()
+          || (size_t)bd.to >= ligand.atoms.size())
+        throw std::runtime_error("featuriseProtein: bond endpoint out of bounds");
+  }
   int ligandTokens = 0;
   // protenix and OpenDDE tokenise a ligand that is a standard residue - Protenix's STD_RESIDUES: the twenty amino acids
   // and UNK, A G C U N, DA DG DC DT DN - whose CCD type is a polymer's as that residue, one token (tokenizer.py). A
@@ -1649,10 +1698,10 @@ LF_PART_FN(6) Batch featuriseProtein(const std::string& sequence, const Featuris
   }
 
   b.outputAsymId = b.asymId;
-  struct Group { int base; const std::vector<CompBond>* bonds; };
+  struct Group { int base, count; const std::vector<CompBond>* bonds; };
   std::vector<Group> bondedGroups;
-  for (auto& span : b.modifiedSpans) if (!span.oneToken) bondedGroups.push_back({span.from, &span.bonds});
-  for (size_t k = 0; k < ligands.size(); ++k) if (!freeResidue(k)) bondedGroups.push_back({ligandStart[k], &ligands[k].bonds});
+  for (auto& span : b.modifiedSpans) if (!span.oneToken) bondedGroups.push_back({span.from, span.count, &span.bonds});
+  for (size_t k = 0; k < ligands.size(); ++k) if (!freeResidue(k)) bondedGroups.push_back({ligandStart[k], (int)ligands[k].atoms.size(), &ligands[k].bonds});
   int chainCount = (int)chains.size();
   auto globalResidue = [&](const BondEnd& e) {
     int global = e.residue - 1;
@@ -1666,7 +1715,7 @@ LF_PART_FN(6) Batch featuriseProtein(const std::string& sequence, const Featuris
       if (li >= (int)ligands.size()) throw std::runtime_error(where + ": no chain " + std::to_string(e.asym));
       const Component& ligand = ligands[li];
       auto parts = partsOf(ligand);
-      const CompPart* part = parts.size() == 1 ? &parts[0] : (e.residue - 1 >= 0 && e.residue - 1 < (int)parts.size() ? &parts[e.residue - 1] : nullptr);
+      const CompPart* part = parts.size() == 1 ? &parts[0] : (e.residue >= 1 && (size_t)(e.residue - 1) < parts.size() ? &parts[(size_t)(e.residue - 1)] : nullptr);
       if (!part) throw std::runtime_error(where + ": " + ligand.code + " has no residue " + std::to_string(e.residue));
       for (int k = 0; k < part->count; ++k)
         if (e.hasAtom && ligand.atoms[part->from + k].name == e.atom) return ligandStart[li] + part->from + k;
@@ -1870,7 +1919,7 @@ LF_PART_FN(6) Batch featuriseProtein(const std::string& sequence, const Featuris
         // (the component's graph as the job gave it: the leaving atoms a bond removes are still in it)
         const Component& whole = k < (int)o.ligands.size() ? o.ligands[k] : ligand;
         const CompGraph* graph = whole.residues.empty() ? &whole.graph
-            : (number - 1 >= 0 && number - 1 < (int)whole.residues.size() ? &whole.residues[number - 1].graph
+            : (number >= 1 && (size_t)(number - 1) < whole.residues.size() ? &whole.residues[(size_t)(number - 1)].graph
                : whole.residues.size() == 1 ? &whole.residues[0].graph : nullptr);
         if (!graph || graph->names.empty()) return false;
         d.code = part.code.empty() ? ligand.code : part.code; d.graph = graph; d.kind = "ligand";
@@ -2071,6 +2120,9 @@ LF_PART_FN(6) Batch featuriseProtein(const std::string& sequence, const Featuris
     };
     for (auto& g : bondedGroups)
       for (auto& bd : *g.bonds) {
+        if (g.base < 0 || g.count < 0 || g.base > tokens - g.count
+            || bd.from < 0 || bd.to < 0 || bd.from >= g.count || bd.to >= g.count)
+          throw std::runtime_error("featuriseProtein: bond endpoint out of bounds");
         set(g.base + bd.from, g.base + bd.to, bd.order);
         if (o.symmetriseBonds) set(g.base + bd.to, g.base + bd.from, bd.order);
       }
