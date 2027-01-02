@@ -91,6 +91,10 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   auto flip = [](char d) noexcept -> char { return d == '/' ? '\\' : '/'; };
   const auto& gb = graph.bonds;
   if (ng <= 48 && gb.size() <= 96) {
+    for (const auto& e : gb) {
+      if (e.from < 0 || e.from >= ng || e.to < 0 || e.to >= ng)
+        throw std::runtime_error("stereo0DOf: graph bond endpoint out of range");
+    }
     auto going = [&](int x, int y) noexcept -> char {
       for (const auto& e : gb) {
         if (e.from == x && e.to == y) return e.direction;
@@ -104,6 +108,7 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
       if (b.a >= n || b.b >= n) continue;
       const int a = std::min(b.a, b.b);
       const int c = std::max(b.a, b.b);
+      if (c >= ng) throw std::runtime_error("stereo0DOf: E/Z bond atom exceeds graph atoms");   // a <= c
       int L = -1, R = -1;
       char dLa = 0, dcR = 0;
       for (const auto& e : gb) {

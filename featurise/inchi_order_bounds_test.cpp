@@ -179,18 +179,32 @@ void testDoubleBonds() {
     checkEq("E/Z end past heavyCount", show(stereo0DOf(skipped)), "b0[0,1,2,3]even");
   }
 
-  const int ng = 60;
-  for (const auto& bad : {gbond(-1, 5), gbond(ng, 5), gbond(5, -1), gbond(5, ng)}) {
-    expectThrow("graph bond endpoint", "stereo0DOf: graph bond endpoint", [&] {
-      InchiInput x = ezChain(ng, ng);
-      x.graph.bonds.push_back(bad);
-      (void)stereo0DOf(x);
-    });
+  // Both the small scan (ng=6) and the CSR path (ng=60) must reject OOB graph bond endpoints and E/Z atoms >= ng.
+  for (int ng : {6, 60}) {
+    for (const auto& bad : {gbond(-1, 1, '/'), gbond(ng, 1, '/'), gbond(100, 1, '/'), gbond(1, -1, '/'), gbond(1, ng, '/')}) {
+      expectThrow("graph bond endpoint", "stereo0DOf: graph bond endpoint", [&] {
+        InchiInput x = ezChain(ng, ng);
+        x.graph.bonds.push_back(bad);
+        (void)stereo0DOf(x);
+      });
+    }
+    const int n = ng + 5;
+    for (const auto& bad : {rbond(ng - 1, ng + 2, 2), rbond(ng + 2, ng - 1, 2), rbond(ng + 1, ng + 2, 2), rbond(ng - 1, ng, 2)}) {
+      expectThrow("E/Z atom past graph", "stereo0DOf: E/Z bond atom exceeds graph atoms", [&] {
+        InchiInput x = ezChain(ng, n);
+        x.view.m.bonds[0] = bad;
+        (void)stereo0DOf(x);
+      });
+    }
   }
-  for (const auto& bad : {rbond(49, 52, 2), rbond(52, 49, 2), rbond(51, 52, 2), rbond(49, 50, 2)}) {
-    expectThrow("E/Z atom past graph", "stereo0DOf: E/Z bond atom exceeds graph atoms", [&] {
-      InchiInput x = ezChain(50, 55);
-      x.view.m.bonds[0] = bad;
+
+  // CSR trigger via gb.size() > 96 even when ng <= 48.
+  {
+    InchiInput x = ezChain(20, 20);
+    while (x.graph.bonds.size() <= 96) x.graph.bonds.push_back(gbond(4, 5, 0));
+    checkEq("small ng high bond count CSR trans", show(stereo0DOf(x)), "b0[0,1,2,3]even");
+    x.graph.bonds.push_back(gbond(0, 20, 0));
+    expectThrow("small ng high bond count CSR OOB", "stereo0DOf: graph bond endpoint", [&] {
       (void)stereo0DOf(x);
     });
   }
@@ -217,6 +231,28 @@ void testSummaryJson() {
   checkEq("plain names", namesJson({"C1", "", "CL12"}), wrapNames("\"C1\",\"\",\"CL12\""));
   checkEq("escapes", namesJson({"a\"b\\c", "\b\f\n\r\t\x01\x1f", "\x7f\xc3\xa9 /"}),
           wrapNames("\"a\\\"b\\\\c\",\"\\b\\f\\n\\r\\t\\u0001\\u001f\",\"\x7f\xc3\xa9 /\""));
+  // Embedded NUL byte and every ASCII control code 0x00..0x1f.
+  checkEq("embedded NUL", namesJson({std::string("a\0b", 3)}), wrapNames("\"a\\u0000b\""));
+  {
+    std::string allCtrl;
+    std::string wantCtrl;
+    for (int c = 0; c < 0x20; ++c) {
+      allCtrl.push_back((char)c);
+      switch (c) {
+        case '\b': wantCtrl += "\\b"; break;
+        case '\f': wantCtrl += "\\f"; break;
+        case '\n': wantCtrl += "\\n"; break;
+        case '\r': wantCtrl += "\\r"; break;
+        case '\t': wantCtrl += "\\t"; break;
+        default: {
+          char esc[8];
+          std::snprintf(esc, sizeof esc, "\\u00%02x", c);
+          wantCtrl += esc;
+        }
+      }
+    }
+    checkEq("all 0x00..0x1f controls", namesJson({allCtrl}), wrapNames("\"" + wantCtrl + "\""));
+  }
 
   // 120 control characters are 720 bytes escaped, more than JsonBuf::buf holds; the clean prefix moves the run
   // across every buffer offset
