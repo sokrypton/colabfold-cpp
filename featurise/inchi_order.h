@@ -48,6 +48,8 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   const canon::View& view = input.view;
   const auto& m = view.m;
   const int n = view.heavyCount;
+  if (n < 0 || (size_t)n > m.atoms.size() || (size_t)n > m.atomBonds.size())
+    throw std::runtime_error("stereo0DOf: heavyCount exceeds molecule atom tables");
   std::vector<Stereo0D> out;
   for (int i = 0; i < n; i += 1) {
     const int tag = m.atoms[i].tag;
@@ -57,8 +59,10 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
     int nb[4];
     int nbLen = 0;
     for (int b : m.atomBonds[i]) {
+      if (b < 0 || (size_t)b >= m.bonds.size()) throw std::runtime_error("stereo0DOf: bond index out of range");
+      if (m.bonds[b].a < 0 || m.bonds[b].b < 0) throw std::runtime_error("stereo0DOf: negative bond endpoint");
       const int x = m.bonds[b].a == i ? m.bonds[b].b : m.bonds[b].a;
-      if (x < n) nb[nbLen++] = x;
+      if (x < n) nb[nbLen++] = x;   // an atom past heavyCount is an explicit hydrogen
     }
     if (nbLen < 3 || nbLen > 4) continue;
     Stereo0D s;
@@ -70,9 +74,14 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
     s.parity = nbLen == 4 ? (tag == 1 ? "even" : "odd") : (tag == 2 ? "even" : "odd");
     out.push_back(std::move(s));
   }
+  auto refuseNegativeEnd = [](const auto& b) {
+    if (b.a < 0 || b.b < 0) throw std::runtime_error("stereo0DOf: negative E/Z bond endpoint");
+  };
   bool hasEZ = false;
   for (const auto& b : m.bonds) {
-    if ((b.stereo == 2 || b.stereo == 3) && b.a < n && b.b < n) {
+    if (b.stereo != 2 && b.stereo != 3) continue;
+    refuseNegativeEnd(b);
+    if (b.a < n && b.b < n) {
       hasEZ = true;
       break;
     }
@@ -82,6 +91,10 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   auto flip = [](char d) noexcept -> char { return d == '/' ? '\\' : '/'; };
   const auto& gb = graph.bonds;
   if (ng <= 48 && gb.size() <= 96) {
+    for (const auto& e : gb) {
+      if (e.from < 0 || e.from >= ng || e.to < 0 || e.to >= ng)
+        throw std::runtime_error("stereo0DOf: graph bond endpoint out of range");
+    }
     auto going = [&](int x, int y) noexcept -> char {
       for (const auto& e : gb) {
         if (e.from == x && e.to == y) return e.direction;
@@ -91,9 +104,11 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
     };
     for (const auto& b : m.bonds) {
       if (b.stereo != 2 && b.stereo != 3) continue;
+      refuseNegativeEnd(b);
       if (b.a >= n || b.b >= n) continue;
       const int a = std::min(b.a, b.b);
       const int c = std::max(b.a, b.b);
+      if (c >= ng) throw std::runtime_error("stereo0DOf: E/Z bond atom exceeds graph atoms");   // a <= c
       int L = -1, R = -1;
       char dLa = 0, dcR = 0;
       for (const auto& e : gb) {
@@ -125,7 +140,12 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   }
   struct AdjDir { int to; char dir; };
   std::vector<int> off(ng + 1, 0);
-  for (const auto& b : graph.bonds) { ++off[b.from + 1]; ++off[b.to + 1]; }
+  for (const auto& b : graph.bonds) {
+    if (b.from < 0 || b.from >= ng || b.to < 0 || b.to >= ng)
+      throw std::runtime_error("stereo0DOf: graph bond endpoint out of range");
+    ++off[b.from + 1];
+    ++off[b.to + 1];
+  }
   for (int i = 0; i < ng; ++i) off[i + 1] += off[i];
   std::vector<AdjDir> adj(off[ng]);
   std::vector<int> cur(off.begin(), off.begin() + ng);
@@ -142,9 +162,11 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   };
   for (const auto& b : m.bonds) {
     if (b.stereo != 2 && b.stereo != 3) continue;
+    refuseNegativeEnd(b);
     if (b.a >= n || b.b >= n) continue;
     const int a = std::min(b.a, b.b);
     const int c = std::max(b.a, b.b);
+    if (c >= ng) throw std::runtime_error("stereo0DOf: E/Z bond atom exceeds graph atoms");   // a <= c
     int L = -1, R = -1;
     char dLa = 0, dcR = 0;
     for (int idx = off[a]; idx < off[a + 1]; ++idx) {
@@ -508,16 +530,44 @@ struct JsonBuf {
       out.append(lit, n);
     }
   }
-  void putStr(const std::string& s) {
-    const size_t n = s.size();
+  void putSpan(const char* p, size_t n) {
     if (n <= 128) {
       ensure(n);
-      if (n) std::memcpy(buf + len, s.data(), n);
+      if (n) std::memcpy(buf + len, p, n);
       len += n;
     } else {
       flush();
-      out.append(s);
+      out.append(p, n);
     }
+  }
+  // `s` quoted as JSON.stringify quotes it. An escape is up to six bytes for one, so each reserves its own room.
+  void putJsonStr(const std::string& s) {
+    putChar('"');
+    size_t from = 0;   // the unescaped run not yet written
+    for (size_t i = 0; i < s.size(); ++i) {
+      const unsigned char c = (unsigned char)s[i];
+      if (c >= 0x20 && c != '"' && c != '\\') continue;
+      putSpan(s.data() + from, i - from);
+      from = i + 1;
+      ensure(6);
+      buf[len++] = '\\';
+      switch (c) {
+        case '"': case '\\': buf[len++] = (char)c; break;
+        case '\b': buf[len++] = 'b'; break;
+        case '\f': buf[len++] = 'f'; break;
+        case '\n': buf[len++] = 'n'; break;
+        case '\r': buf[len++] = 'r'; break;
+        case '\t': buf[len++] = 't'; break;
+        default:
+          buf[len++] = 'u';
+          buf[len++] = '0';
+          buf[len++] = '0';
+          buf[len++] = (char)('0' + (c >> 4));   // c < 0x20
+          buf[len++] = "0123456789abcdef"[c & 15];
+      }
+    }
+    putSpan(s.data() + from, s.size() - from);
+    putChar('"');
   }
   void putInt(int v) {
     static constexpr char kDigits[201] =
@@ -580,6 +630,8 @@ struct JsonBuf {
 
 // tools/check-inchi-order.mjs's summary(x), as JSON.stringify writes it: what chem-probe inchi-order prints
 inline std::string roundTripSummaryJson(const RoundTrip& x) {
+  if (x.mol.atoms.size() < x.atoms.size())
+    throw std::runtime_error("roundTripSummaryJson: mol.atoms shorter than atoms");
   std::string s;
   s.reserve(96 + x.atoms.size() * 10 + x.bonds.size() * 10 + x.order.size() * 4 +
             x.bioemu2.names.size() * 6 + x.bioemu2.element.size() * 4 + x.bioemu2.charge.size() * 3 +
@@ -612,9 +664,7 @@ inline std::string roundTripSummaryJson(const RoundTrip& x) {
   jb.putLit(",\"bioemu2\":{\"names\":[");
   for (size_t i = 0; i < x.bioemu2.names.size(); ++i) {
     if (i) jb.putChar(',');
-    jb.putChar('"');
-    jb.putStr(x.bioemu2.names[i]);
-    jb.putChar('"');
+    jb.putJsonStr(x.bioemu2.names[i]);
   }
   jb.putLit("],\"element\":");
   jb.putIntList(x.bioemu2.element);
