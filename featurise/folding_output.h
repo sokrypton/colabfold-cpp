@@ -48,7 +48,9 @@ LF_PART_FN(0) std::vector<std::string> orderedChains(const Json& job)
 #endif
 inline int numbered(const Json& job, const char* key, const std::string& chain, int position) {
   const auto* map = job.get(key);
-  const auto* vals = map ? map->get(chain) : nullptr;
+  if (map && !map->isNull() && !map->isObject())
+    throw std::runtime_error(std::string(key ? key : "residueNumbering") + ": expected object");
+  const auto* vals = (map && map->isObject()) ? map->get(chain) : nullptr;
   if (!vals) return position;
   if (!vals->isArray())
     throw std::runtime_error(std::string(key ? key : "residueNumbering") + ": expected array for chain " + chain);
@@ -626,7 +628,9 @@ inline double parseDoubleFastOrJs(const std::string& s) {
 }
 
 inline int numberedFromMap(const Json* map, const char* key, const std::string& chain, int position) {
-  const auto* vals = map ? map->get(chain) : nullptr;
+  if (map && !map->isNull() && !map->isObject())
+    throw std::runtime_error(std::string(key ? key : "residueNumbering") + ": expected object");
+  const auto* vals = (map && map->isObject()) ? map->get(chain) : nullptr;
   if (!vals) return position;
   if (!vals->isArray())
     throw std::runtime_error(std::string(key ? key : "residueNumbering") + ": expected array for chain " + chain);
@@ -1065,6 +1069,9 @@ LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<
   }
 
   const auto* jobNumbering = job.get("residueNumbering");
+  if (jobNumbering && !jobNumbering->isNull() && !jobNumbering->isObject())
+    throw std::runtime_error("residueNumbering: expected object");
+  if (jobNumbering && jobNumbering->isNull()) jobNumbering = nullptr;
   out_detail::FlatEdgeMap declared;
   if (const auto* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs)) {
     declared.reserve(pairs->a.size());
@@ -2767,6 +2774,12 @@ LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
   if (!af2(model) && model != "bioemu2") {
     const auto* byChainModel = job.get("modelResidueNumbering");
     const auto* byChainOut = job.get("residueNumbering");
+    if (byChainModel && !byChainModel->isNull() && !byChainModel->isObject())
+      throw std::runtime_error("modelResidueNumbering: expected object");
+    if (byChainOut && !byChainOut->isNull() && !byChainOut->isObject())
+      throw std::runtime_error("residueNumbering: expected object");
+    if (byChainModel && byChainModel->isNull()) byChainModel = nullptr;
+    if (byChainOut && byChainOut->isNull()) byChainOut = nullptr;
     struct ChainNumCache {
       const Json* modelIds = nullptr;
       const Json* outNums = nullptr;

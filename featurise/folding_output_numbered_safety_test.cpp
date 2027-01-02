@@ -82,6 +82,23 @@ lf::input::Block makeTwoResBlock() {
 void testNumberedAndNumberedFromMap() {
   using namespace lf::input;
 
+  // Non-object (non-null) top-level residueNumbering map must throw std::runtime_error (not silently fallback).
+  for (const char* badMap : {R"("oops")", "[1,2]", "42", "true"}) {
+    const auto job = json(std::string(R"({"residueNumbering":)") + badMap + "}");
+    const auto* rn = job.get("residueNumbering");
+    expectThrows<std::runtime_error>([&] { (void)numbered(job, "residueNumbering", "A", 1); },
+                                     "expected object", "numbered non-object map");
+    expectThrows<std::runtime_error>([&] { (void)out_detail::numberedFromMap(rn, "residueNumbering", "A", 1); },
+                                     "expected object", "numberedFromMap non-object map");
+  }
+  // Explicit null top-level residueNumbering is treated as absent.
+  {
+    const auto jobNull = json(R"({"residueNumbering":null})");
+    check(numbered(jobNull, "residueNumbering", "A", 5) == 5, "numbered null map fallback");
+    check(out_detail::numberedFromMap(jobNull.get("residueNumbering"), "residueNumbering", "A", 5) == 5,
+          "numberedFromMap null map fallback");
+  }
+
   // Non-array chain values must throw std::runtime_error (not misleading vector::_M_range_check).
   for (const char* badVal : {R"("bad")", "42", "{}", "null", "true"}) {
     const auto job = json(std::string(R"({"residueNumbering":{"A":)") + badVal + "}}");
