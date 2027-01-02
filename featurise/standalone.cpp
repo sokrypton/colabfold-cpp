@@ -592,6 +592,14 @@ static std::vector<std::string> ccdFlag(const Run& run) {
 static fetch::ModelWeights weightsFor(const Run& run, const std::string& port) {
   std::string owner = fetch::portOf(run.model);
   if (owner != port) throw std::runtime_error(run.model + " is folded by the " + owner + " binary, not the " + port + " one");
+  // A subset build needs the same check before a terms prompt or a download as at fold time.
+  // Use the dialect row name except for OFold, which has no row.
+  if (!BUILT_MODELS.empty() && port == "af3") {
+    std::string row = run.model == "ofold" ? "ofold" : familyFor(run.model).name;
+    if (row == "alphafold3") row = "af3";
+    if ((":" + BUILT_MODELS + ":").find(":" + row + ":") == std::string::npos)
+      throw std::runtime_error("this cf-af3 was built with --models=" + BUILT_MODELS + " and cannot fold " + row);
+  }
   // --weights=<dir>: the model's checkpoint already on disk, nothing fetched (and the second model a port reads beside it
   // by its own flag: ESMFold2's ESM-C tower --esmc-weights=, chai-1's ESM2 --esm-weights=)
   if (const std::string given = run.args.option("weights"); !given.empty()) {
