@@ -419,7 +419,8 @@ void testAlignmentEndToEndParity() {
     const std::string s2500 = makeRandomSeq(rng, 2500, false);
     const std::string t2500 = mutateSeqWithIndels(rng, s2500, false);
     checkAll3Align(s2500.substr(0, 64), s2500, "alignPositions asym 64x2500");
-    checkAll3Align(t2500.substr(0, 2500), s2500, "alignPositions boundary 2500");
+    checkAll3Align(t2500.substr(0, 2500), s2500, "alignPositions mutated 2500");
+    checkAll3Align(s2500, s2500, "alignPositions boundary 2500");
     const std::string s2501 = s2500 + "W";
     checkAll3Align(s2501, s2501, "alignPositions overflow-guard 2501");
   }
@@ -429,6 +430,9 @@ void testAlignmentEndToEndParity() {
     checkAll3Boltz(b2900.substr(0, 65), b2900, "boltzLocalStarts asym 65x2900");
     const std::string b2901 = b2900 + "W";
     checkAll3Boltz(b2901.substr(0, 65), b2901, "boltzLocalStarts asym 65x2901");
+    // The guard uses min(nA, nB). Both dimensions must cross it to select the wider fallback.
+    checkAll3Boltz(b2900, b2900, "boltzLocalStarts boundary 2900");
+    checkAll3Boltz(b2901, b2901, "boltzLocalStarts overflow-guard 2901");
   }
   gSimdTestMaxLevel = 2;
 }
