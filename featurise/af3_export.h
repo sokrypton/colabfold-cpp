@@ -271,7 +271,16 @@ struct RawSparseSink {
   int* idxPtr() noexcept { return idx.asInt(); }
   float* valPtr() noexcept { return val.asFloat(); }
   void compact(size_t rows, int maxNz, int K) {
+    // Validate widths, rows * maxNz overflow, and source buffer lengths before the K >= maxNz no-op
+    // (matching templates.h::compactSparseRows).
+    if (K < 0 || maxNz < 0) throw std::runtime_error("RawSparseSink::compact: negative K or maxNz");
+    if (rows > 0 && (size_t)maxNz > std::numeric_limits<size_t>::max() / rows)
+      throw std::runtime_error("RawSparseSink::compact: size overflow");
+    const size_t srcNeed = rows * (size_t)maxNz;
+    if (idx.size() < srcNeed || val.size() < srcNeed)
+      throw std::runtime_error("RawSparseSink::compact: source buffer shorter than rows * maxNz");
     if (K >= maxNz) return;
+    // (K < maxNz here, so rows * K fits wherever rows * maxNz does)
     const size_t newCount = rows * (size_t)K;
     RawWords newIdx(newCount);
     RawWords newVal(newCount);
@@ -306,8 +315,9 @@ struct RawSparseSink {
         }
       }
     };
+    // (nothing to copy when K or rows is 0, and the empty destination is null, which memcpy may not be given)
     if (newCount >= (size_t)65536 && rows >= 1024) detail::parallelFor(rows, (size_t)16384, pack);
-    else pack(0, rows, 0);
+    else if (newCount > 0) pack(0, rows, 0);
     if (pool) {
       pool->idx = std::move(idx);
       pool->val = std::move(val);
@@ -2782,6 +2792,18 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
 #endif
 }
 
+// One modelSeeds entry: a number, or a number written as text ("42", as FoldBench's jobs do). jsToNumber alone
+// reads true as 1 and false, null, "" and [] as 0, so each of those folded at a seed the job never named.
+// Embedded NUL bytes are also rejected so strtod cannot silently accept a numeric prefix ("42\0junk").
+inline double parseModelSeed(const Json& v) {
+  if (v.isNumber()) return v.n;
+  if (v.isString()) {
+    if (v.s.find('\0') != std::string::npos) return NAN;
+    if (!trimWs(v.s).empty()) return jsToNumber(&v);
+  }
+  throw std::runtime_error("modelSeeds: seed must be a non-negative integer");
+}
+
 #endif  // LF_PART_HAS(1)
 
 LF_PART_FN(1) Af3Export exportAf3(const Args& args)
@@ -2866,8 +2888,8 @@ LF_PART_FN(1) Af3Export exportAf3(const Args& args)
       }
       const Json* ms = first ? first->get("modelSeeds") : nullptr;
       if (ms != nullptr && !ms->isNull()) {
-        if (ms->isArray()) for (auto& v : ms->a) seeds.push_back(jsToNumber(&v));
-        else seeds.push_back(jsToNumber(ms));
+        if (ms->isArray()) for (auto& v : ms->a) seeds.push_back(parseModelSeed(v));
+        else seeds.push_back(parseModelSeed(*ms));
       }
       // The annotated-CIF bridge opts in explicitly; ordinary JSON retains its existing bond policy.
       const Json* topology = first ? first->get("_bondsAreTopology") : nullptr;
