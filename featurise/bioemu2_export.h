@@ -55,28 +55,33 @@ inline std::vector<std::string> splitA3mByChains(const std::string& a3m, const s
   for (int len : lengths) if (len > 0) totalCols += (size_t)len;
   if (totalCols > 0) {
     const size_t estRows = std::max<size_t>(1, a3m.size() / (totalCols + 8));
-    const size_t hdrAllowance = std::min(a3m.size(), estRows * 16);
+    const size_t hdrAllowance = std::min(a3m.size(), estRows <= SIZE_MAX / 16 ? estRows * 16 : SIZE_MAX);
     for (size_t c = 0; c < nChains; ++c) {
       const size_t colBytes = lengths[c] > 0 ? (size_t)lengths[c] : 1;
-      texts[c].reserve(a3m.size() * colBytes / totalCols + hdrAllowance + 64);
+      const size_t share = (a3m.size() <= SIZE_MAX / colBytes) ? (a3m.size() * colBytes / totalCols)
+                                                               : ((a3m.size() / totalCols) * colBytes);
+      const size_t cap = (share <= SIZE_MAX - hdrAllowance && share + hdrAllowance <= SIZE_MAX - 64)
+                             ? (share + hdrAllowance + 64)
+                             : a3m.size();
+      texts[c].reserve(cap);
     }
   }
   size_t used = 0;
   bioemu2::detail::forEachA3mRecordView(a3m, [&](std::string_view header, std::string_view row) {
     for (auto& text : texts) {
-      text.append(header.data(), header.size());
+      if (!header.empty()) text.append(header.data(), header.size());
       text.push_back('\n');
     }
     const char* rd = row.data();
     const size_t rn = row.size();
     size_t chain = 0, runStart = 0, i = 0;
-    int column = 0;
-    int curLen = lengths[0];
+    int64_t column = 0;
+    int64_t curLen = lengths[0];
     while (i < rn && chain < nChains - 1) {
-      const int need = curLen - column;
+      const int64_t need = curLen - column;
       if (need > 1) {
         const size_t step = std::min((size_t)need, rn - i);
-        int nonIns = 0;
+        int64_t nonIns = 0;
         const char* p = rd + i;
         for (size_t k = 0; k < step; ++k)
           nonIns += ((unsigned)((unsigned char)p[k] - (unsigned char)'a') > 25u && p[k] != '.') ? 1 : 0;
@@ -144,19 +149,24 @@ inline bioemu2::Template smilesTemplate(const std::string& smiles) {
     componentAtom.push_back(at < (int)c.atoms.size() && c.atoms[at].element == a.element ? at++ : -1);
   for (size_t i = 0, k = 0; i < trip.atoms.size(); ++i) {
     if (trip.atoms[i].element == 1) continue;
-    const int from = trip.order[i] < 0 ? -1 : componentAtom[trip.order[i]];
-    if (from < 0 || from >= (int)c.atoms.size() || c.atoms[from].element != trip.bioemu2.element[k])
+    const int orderIdx = (i < trip.order.size()) ? trip.order[i] : -1;
+    const int from = (orderIdx < 0 || (size_t)orderIdx >= componentAtom.size()) ? -1 : componentAtom[(size_t)orderIdx];
+    if (from < 0 || (size_t)from >= c.atoms.size() || k >= trip.bioemu2.element.size() ||
+        c.atoms[(size_t)from].element != trip.bioemu2.element[k])
       throw std::runtime_error("BioEmu2: SMILES " + smiles + ": the InChI round trip's atom " + std::to_string(i) +
                                " has no matching SMILES atom");
-    placed.push_back(&c.atoms[from]);
+    placed.push_back(&c.atoms[(size_t)from]);
     ++k;
   }
   double n = (double)placed.size(), mean[3] = {0, 0, 0};
   for (auto* a : placed) { mean[0] += a->x / n; mean[1] += a->y / n; mean[2] += a->z / n; }
   for (auto* a : placed) {
-    t.coords.push_back((float)(a->x - mean[0]));
-    t.coords.push_back((float)(a->y - mean[1]));
-    t.coords.push_back((float)(a->z - mean[2]));
+    const double coords[3] = {a->x - mean[0], a->y - mean[1], a->z - mean[2]};
+    for (double v : coords) {
+      if (!std::isfinite(v) || std::fabs(v) > (double)std::numeric_limits<float>::max())
+        throw std::runtime_error("BioEmu2: SMILES " + smiles + " produced non-finite or overflowing conformer coordinates");
+      t.coords.push_back((float)v);
+    }
   }
   for (auto& b : trip.bioemu2.bonds) t.bonds.push_back({b.first, b.second});
   return t;
@@ -511,6 +521,10 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   };
 
   const size_t nAtoms = F.atomKeys.size();
+  if (nAtoms > SIZE_MAX / 3)
+    throw std::runtime_error(path + " has too many atoms to materialize propagation coordinates");
+  if (!F.labels.empty() && F.labels.size() < nAtoms)
+    throw std::runtime_error(path + " feature labels shorter than atomKeys");
   std::vector<RawTargetChain> rawChains;
   std::unordered_map<std::string_view, uint32_t> chainById;
   std::vector<AtomRefSlot> atomSlots(nAtoms);
@@ -657,11 +671,12 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
       const auto& tc = rawChains[chainPerm[slot.chainIdx]];
       return tc.id + ":" + std::to_string(tc.positions[slot.posIdx].output) + ":" + std::string(nameView);
     };
+    if (!atom) throw std::runtime_error(path + " is missing mapped atom " + makeErrKey());
     if (atom->duplicate) throw std::runtime_error(path + " has ambiguous duplicate atom " + makeErrKey());
     for (int axis = 0; axis < 3; ++axis) {
       const std::string_view sv = trimWsView(atom->xyz[axis]);
       double value = NAN;
-      if (!ccdParseStrictDouble(sv, value) || std::abs(value) > std::numeric_limits<float>::max())
+      if (!ccdParseStrictDouble(sv, value) || !std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
         throw std::runtime_error(path + " has invalid Cartn_" + "xyz"[axis] + " coordinate for " + makeErrKey());
       dst[i * 3 + (size_t)axis] = (float)value;
     }
@@ -883,20 +898,30 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
   const int maxMsa = (int)asked;
   bioemu2::Features F = bioemu2::featurise(job, ccd, mode, contactsPath.empty() ? nullptr : &contacts, smiles, maxMsa);
   const int T = F.tokens, N = F.atomsPadded;
+  if (T < 0 || N < 0 || (size_t)N > SIZE_MAX / 3 || (size_t)T > SIZE_MAX / std::max<size_t>(1, (size_t)T))
+    throw std::runtime_error("BioEmu2 features have invalid negative or overflowing token/atom counts");
   const auto numbering = readResidueNumbering(args);
   std::map<std::string, int> polymerAsym;
   int polymer = 0;
   for (auto& chain : job.chains)
     if (chain.kind == "protein" || chain.kind == "rna" || chain.kind == "dna") polymerAsym[chain.id] = ++polymer;
+  auto checkedNumberingAt = [](const std::vector<int>& table, const std::string& chain, int residue, const char* kind) -> int {
+    if (residue < 1 || (size_t)(residue - 1) >= table.size())
+      throw std::runtime_error(std::string(kind) + " for chain " + chain + " has no entry for residue " +
+                               std::to_string(residue));
+    return table[(size_t)(residue - 1)];
+  };
   auto outputResidue = [&](const std::string& chain, int residue) {
     auto c = polymerAsym.find(chain);
     if (c == polymerAsym.end()) return residue;
     auto n = numbering.output.find(c->second);
-    return n == numbering.output.end() ? residue : n->second.at(residue - 1);
+    return n == numbering.output.end() ? residue : checkedNumberingAt(n->second, chain, residue, "residueNumbering");
   };
   // Preserve the original chain origin; only explicit within-chain gaps affect positions.
   if (!numbering.model.empty()) {
-    auto& resIdxVec = F.ints["residue_index"];
+    auto& resIdxVec = F.ints.at("residue_index");
+    if (F.tokenIdxAtAtom.size() < F.atomKeys.size() || F.residueIdx.size() < F.atomKeys.size())
+      throw std::runtime_error("BioEmu2 features have mismatched atom index tables for modelResidueNumbering");
     const std::string* prevChain = nullptr;
     const std::vector<int>* prevModel = nullptr;
     for (size_t atom = 0; atom < F.atomKeys.size(); ++atom) {
@@ -910,9 +935,19 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
           prevModel = (n != numbering.model.end()) ? &n->second : nullptr;
         }
       }
-      if (prevModel)
-        resIdxVec[F.tokenIdxAtAtom[atom]] =
-            F.residueIdx[atom] + (prevModel->at(residue - 1) - prevModel->at(0)) - (residue - 1);
+      if (prevModel) {
+        if (prevModel->empty())
+          throw std::runtime_error("modelResidueNumbering for chain " + chain + " is empty");
+        const int targetNum = checkedNumberingAt(*prevModel, chain, residue, "modelResidueNumbering");
+        const int tokIdx = F.tokenIdxAtAtom[atom];
+        if (tokIdx < 0 || (size_t)tokIdx >= resIdxVec.size())
+          throw std::runtime_error("BioEmu2 token index out of bounds while applying modelResidueNumbering");
+        const int64_t shifted = (int64_t)F.residueIdx[atom] + ((int64_t)targetNum - (int64_t)(*prevModel)[0]) -
+                                ((int64_t)residue - 1);
+        if (shifted < (int64_t)std::numeric_limits<int>::min() || shifted > (int64_t)std::numeric_limits<int>::max())
+          throw std::runtime_error("modelResidueNumbering for chain " + chain + " overflows 32-bit residue_index");
+        resIdxVec[(size_t)tokIdx] = (int)shifted;
+      }
     }
   }
 
@@ -944,15 +979,21 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
     // Even finite float inputs at opposite extremes can overflow when centred.
     for (float v : F.floats.at("coords_cond"))
       if (!std::isfinite(v)) throw std::runtime_error(propagateFrom + " has overflowing centred coordinates");
+    if (flat.size() > (size_t)N * 3)
+      throw std::runtime_error(propagateFrom + " has more mapped coordinates than padded atoms");
     x0.assign((size_t)N * 3, 0.f);
     std::copy(flat.begin(), flat.end(), x0.begin());
   }
 
   // Compute nValid and optional steering tables before moving tensors out of F into Entries.
   const int S = F.msaRows;
+  if (S < 0) throw std::runtime_error("BioEmu2 features have negative msaRows");
   int nValid = 0;
-  if (T > 0) {
-    const int* maskPtr = F.ints.at("msa_mask").data();
+  if (T > 0 && S > 0) {
+    const auto& msaMask = F.ints.at("msa_mask");
+    if ((size_t)S > SIZE_MAX / (size_t)T || msaMask.size() < (size_t)S * (size_t)T)
+      throw std::runtime_error("BioEmu2 features have truncated msa_mask");
+    const int* maskPtr = msaMask.data();
     for (int s = 0; s < S; ++s) {
       const int* row = maskPtr + (size_t)s * (size_t)T;
       for (int t = 0; t < T; ++t) {
@@ -1005,6 +1046,8 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
       std::vector<int>{}.swap(cc);
       E.iRaw("contact_class", RawWords::zeroed(nPairs));
     } else {
+      if (nPairs > SIZE_MAX / 5 || cc.size() < nPairs * 5)
+        throw std::runtime_error("BioEmu2 features have truncated contact_conditioning");
       RawWords cls = RawWords::zeroed(nPairs);
       int* cp = cls.asInt();
       const int* src = cc.data();
@@ -1042,7 +1085,10 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
   if (const Json* seeds = json.get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
     if (first) {
-      const double v = jsToNumber(first);
+      double v = NAN;
+      if (first->isNumber()) v = first->n;
+      else if (first->isString()) v = lf::jsFlagNumberOf(first->s);
+      else throw std::runtime_error("modelSeeds: seed must be a number");
       if (!std::isfinite(v) || v < 0) throw std::runtime_error("modelSeeds: " + jsNumber(v) + " is not a seed");
       E.m("job.seed", std::floor(v));
     }
@@ -1147,7 +1193,7 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
   tokenChainIdx.reserve((size_t)std::max(T, 0));
   tokenResIds.reserve((size_t)std::max(T, 0));
 
-  int serial = 1;
+  uint64_t serial = 1;
   for (size_t c = 0; c < nChains; ++c) {
     const bioemu2::Chain& chain = job.chains[c];
     const std::string& id = chain.id;
@@ -1174,7 +1220,7 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
       const auto& ak = F.atomKeys[(size_t)atom];
       const int residue = std::get<1>(ak);
       const std::string& name = std::get<2>(ak);
-      const int outRes = outResMap ? outResMap->at((size_t)(residue - 1)) : residue;
+      const int outRes = outResMap ? checkedNumberingAt(*outResMap, id, residue, "residueNumbering") : residue;
       const int token = F.tokenIdxAtAtom[(size_t)atom];
       if (token != lastToken) {
         outTokens.push_back(token);
@@ -1190,7 +1236,7 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
       if (!het && nucleicChain && rawLabel != "UNK" && rawLabel.size() < 3) {
         const size_t pad = 3 - rawLabel.size();
         std::memset(paddedResBuf, ' ', pad);
-        std::memcpy(paddedResBuf + pad, rawLabel.data(), rawLabel.size());
+        if (!rawLabel.empty()) std::memcpy(paddedResBuf + pad, rawLabel.data(), rawLabel.size());
         resView = std::string_view(paddedResBuf, 3);
       }
       const int z = F.element[(size_t)atom];
@@ -1221,25 +1267,22 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
       char* p = line;
       std::memcpy(p, het ? "HETATM" : "ATOM  ", 6);
       p += 6;
-      p = pdb_detail::writeUintPadded5(p, (uint32_t)(serial % 100000));
+      p = pdb_detail::writeUintPadded5(p, (uint32_t)(serial % 100000u));
       *p++ = ' ';
       if (name.size() < 4 && elem.oneChar) {
         *p++ = ' ';
-        std::memcpy(p, name.data(), name.size());
-        p += name.size();
+        if (!name.empty()) { std::memcpy(p, name.data(), name.size()); p += name.size(); }
         if (name.size() < 3) { std::memset(p, ' ', 3 - name.size()); p += 3 - name.size(); }
       } else {
         const size_t nCopy = std::min<size_t>(name.size(), 4);
-        std::memcpy(p, name.data(), nCopy);
-        p += nCopy;
+        if (nCopy > 0) { std::memcpy(p, name.data(), nCopy); p += nCopy; }
         if (nCopy < 4) { std::memset(p, ' ', 4 - nCopy); p += 4 - nCopy; }
       }
       *p++ = ' ';
       {
         const size_t rnLen = std::min<size_t>(resView.size(), 3);
         if (rnLen < 3) { std::memset(p, ' ', 3 - rnLen); p += 3 - rnLen; }
-        std::memcpy(p, resView.data(), rnLen);
-        p += rnLen;
+        if (rnLen > 0) { std::memcpy(p, resView.data(), rnLen); p += rnLen; }
       }
       *p++ = ' ';
       *p++ = letterChar;
