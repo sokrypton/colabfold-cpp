@@ -274,6 +274,10 @@ void testBitplaneShiftSafety() {
     (void)eqBitplanes64(planes.data(), 33, ~0ULL, score);
   }
 
+  // 4c. Zero-length fillFloatVal with null dst must not invoke std::memset(nullptr, 0, 0) UB.
+  fillFloatVal(nullptr, 0, 0.0f, true);
+  fillFloatVal(nullptr, 0, 1.0f, true);
+
 #if LF_AF2_X86_AVX2
   if (af2HasAvx2()) {
     alignas(32) uint64_t planes256[32 * 4] = {0};

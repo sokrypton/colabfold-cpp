@@ -1383,6 +1383,7 @@ inline void accumDenseBatch4Scalar(int members, int w, bool packed, int r0, int 
 }
 
 inline void fillFloatVal(float* dst, size_t n, float val, bool useAvx2) noexcept {
+  if (n == 0) return;
   if (val == 0.0f) {
     std::memset(dst, 0, n * sizeof(float));
     return;
